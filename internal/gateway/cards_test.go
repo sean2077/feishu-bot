@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sean2077/feishu-bot/internal/core"
 )
@@ -288,6 +289,61 @@ func TestReplyCardFooterIsCompactAndTerminalOnly(t *testing.T) {
 	}
 	if path != "/work/demo" {
 		t.Fatalf("project path = %q", path)
+	}
+}
+
+func TestReplyCardTitleIncludesSessionLabel(t *testing.T) {
+	f := newFixture(t, func(c *core.Config) { c.CardTitle = "MOMO" })
+	r := f.room()
+	s, err := f.s.Session(r.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.g.replyCardTitle(r, s.ID); got != "MOMO" {
+		t.Fatalf("unnamed session title = %q", got)
+	}
+	if err = f.s.SetNativeTitle(r.Key, s.ID, "自动标题"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.g.replyCardTitle(r, s.ID); got != "MOMO · 自动标题" {
+		t.Fatalf("native title suffix = %q", got)
+	}
+	if err = f.s.RenameSession(r.Key, s.ID, "显式名称"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.g.replyCardTitle(r, s.ID); got != "MOMO · 显式名称" {
+		t.Fatalf("renamed session title = %q", got)
+	}
+	label := displaySessionLabel(strings.Repeat("长", replyTitleNameRunes+6))
+	if utf8.RuneCountInString(label) != replyTitleNameRunes || !strings.HasSuffix(label, "…") {
+		t.Fatalf("long session label = %q", label)
+	}
+	card, _ := boundedReplyCardTitle(f.g.replyCardTitle(r, s.ID), "回复", "answer", nil, 0, true, replyDetails{}, time.Second, true, nil)
+	if text := jsonText(card); !strings.Contains(text, "**MOMO · 显式名称**") {
+		t.Fatalf("reply card title = %s", text)
+	}
+}
+
+func TestReplyCardTitleUsesAdoptedSessionName(t *testing.T) {
+	f := newFixture(t, func(c *core.Config) { c.CardTitle = "MOMO" })
+	r := f.room()
+	native := "11111111-2222-3333-4444-555555555555"
+	record, _, err := f.s.BeginAdoption(native, "member", f.c.DataDir, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.s.BindAdoptionRoot(native, r.Key, "om_root", "session-adopted", f.c.DataDir, false, record.Created); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.s.SetAdoptionSessionName(native, "ota-opus"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.g.replyCardTitle(r, "session-adopted"); got != "MOMO · ota-opus" {
+		t.Fatalf("adopted session title = %q", got)
+	}
+	// The adopted name belongs to its own session only.
+	if got := f.g.replyCardTitle(r, "other-session"); got != "MOMO" {
+		t.Fatalf("adopted name leaked to another session: %q", got)
 	}
 }
 

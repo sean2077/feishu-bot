@@ -170,6 +170,54 @@ func (g *Gateway) cardTitle() string {
 	return g.config.CardTitle
 }
 
+// replyTitleNameRunes bounds the session label on a reply card. The bot name
+// is already capped at 40 characters by configuration; the label is shortened
+// separately so the status column keeps its room.
+const replyTitleNameRunes = 24
+
+// replyCardTitle is the assistant name shown on reply cards: the configured
+// bot name plus the current session's display name, so parallel topics and
+// sessions can be told apart. Mentions and configuration keep using
+// cardTitle(), because a display suffix is not a valid @ handle.
+func (g *Gateway) replyCardTitle(room core.Room, session string) string {
+	name := g.sessionDisplayName(room.Key, session)
+	if name == "" {
+		return g.cardTitle()
+	}
+	return g.cardTitle() + " · " + name
+}
+
+// sessionDisplayName resolves what the user can use to recognise this session:
+// the adopted local session name when the room is an adopted topic, then an
+// explicit /rename, then the automatic title derived from the first message.
+// It never reads another room.
+func (g *Gateway) sessionDisplayName(roomKey, session string) string {
+	if record, ok, err := g.store.AdoptedTopicByRoom(roomKey); err == nil && ok && (record.Session == "" || record.Session == session) {
+		if name := displaySessionLabel(record.SessionName); name != "" {
+			return name
+		}
+	}
+	if session == "" {
+		return ""
+	}
+	prefs, err := g.store.Preferences(roomKey, session)
+	if err != nil {
+		return ""
+	}
+	if name := displaySessionLabel(prefs.Name); name != "" {
+		return name
+	}
+	return displaySessionLabel(prefs.NativeTitle)
+}
+
+func displaySessionLabel(name string) string {
+	name = strings.Join(strings.Fields(name), " ")
+	if utf8.RuneCountInString(name) <= replyTitleNameRunes {
+		return name
+	}
+	return cut(name, replyTitleNameRunes-1) + "…"
+}
+
 func escapeCardTitle(title string) string {
 	var b strings.Builder
 	for _, r := range title {

@@ -26,10 +26,14 @@ var renderRetryBase = time.Second
 // A render has at most one provider request and one dirty snapshot. Slow card
 // updates cannot accumulate closures or copies of every streamed token.
 type render struct {
-	mu                                                       sync.Mutex
-	g                                                        *Gateway
-	room                                                     core.Room
-	session                                                  string
+	mu      sync.Mutex
+	g       *Gateway
+	room    core.Room
+	session string
+	// cardTitle is resolved once per render: the bot name plus the session
+	// label at the time the turn started, so streaming updates stay stable and
+	// do not query the store every flush.
+	cardTitle                                                string
 	ctx                                                      context.Context
 	blocks                                                   map[string]*renderBlock
 	order                                                    []string
@@ -60,7 +64,7 @@ type render struct {
 }
 
 func newRender(g *Gateway, s *slot, anchor *core.Delivery) *render {
-	r := &render{g: g, room: s.room, session: s.session.ID, ctx: s.ctx, blocks: map[string]*renderBlock{}, thinking: map[string]string{}, status: "处理中", deliveryID: "preview:" + core.NewID(), started: time.Now().UnixMilli(), details: replyDetails{Model: g.config.Model.Model, ProjectPath: g.workspaceLabel(s.room, s.room.ProjectID, s.workspace.Work), ThinkingIconKey: g.thinkingIcon()}}
+	r := &render{g: g, room: s.room, session: s.session.ID, cardTitle: g.replyCardTitle(s.room, s.session.ID), ctx: s.ctx, blocks: map[string]*renderBlock{}, thinking: map[string]string{}, status: "处理中", deliveryID: "preview:" + core.NewID(), started: time.Now().UnixMilli(), details: replyDetails{Model: g.config.Model.Model, ProjectPath: g.workspaceLabel(s.room, s.room.ProjectID, s.workspace.Work), ThinkingIconKey: g.thinkingIcon()}}
 	if model, ok := g.adoptedTranscriptModel(s.room, s.session.ID, s.session.Profile); ok {
 		r.details.Model = model
 	} else if project, ok := g.config.Project(s.room.ProjectID); ok {
@@ -205,7 +209,11 @@ func (r *render) cardFitLocked(title, answer string, final, success bool) (core.
 	d := r.details
 	d.Model = core.Redact(d.Model, r.g.secrets)
 	d.ProjectPath = core.Redact(d.ProjectPath, r.g.secrets)
-	card, needsFile := boundedReplyCardTitle(r.g.cardTitle(), title, answer, r.thinkingLocked(), r.thinkingCount, final, d, time.Duration(max(int64(0), time.Now().UnixMilli()-r.started))*time.Millisecond, success, r.g.quickTurnControls(r.room, r.session, r.turn, r.finalID, r.requester))
+	cardTitle := r.cardTitle
+	if cardTitle == "" {
+		cardTitle = r.g.cardTitle()
+	}
+	card, needsFile := boundedReplyCardTitle(cardTitle, title, answer, r.thinkingLocked(), r.thinkingCount, final, d, time.Duration(max(int64(0), time.Now().UnixMilli()-r.started))*time.Millisecond, success, r.g.quickTurnControls(r.room, r.session, r.turn, r.finalID, r.requester))
 	if r.notice != "" {
 		card = fitCardBudget(appendReplyNotice(card, r.notice), core.CardPayloadLimit, "…")
 	}
