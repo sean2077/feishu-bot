@@ -47,7 +47,10 @@ AND d.origin IN (SELECT json_extract(value,'$.id') FROM json_each(o.origins)) LI
 	if tx, ok := db.(*sql.Tx); ok {
 		r, exists := g.roomFromKey(room)
 		if exists {
-			_, _, err = g.closeDiscardedOutputTx(context.Background(), tx, id, r, "")
+			// This runs inside render.persist's transaction. The store has one
+			// connection, so the visible title stays the plain bot name here
+			// instead of querying the session label and waiting on itself.
+			_, _, err = g.closeDiscardedOutputTx(context.Background(), tx, id, r, "", g.cardTitle())
 		}
 	}
 	return err
@@ -99,6 +102,13 @@ func (g *Gateway) discardOutput(ctx context.Context, r core.Room, id, actor stri
 	// Holding the same mutex excludes a retry until the whole group commits.
 	if !g.outMu.TryLock() {
 		return result, errOutputBusy
+	}
+	// Resolve the title before the transaction: the store uses one connection,
+	// so reading sessions inside it would wait on itself.
+	cardTitle := g.cardTitle()
+	var discardSession string
+	if err := g.store.DB.QueryRowContext(ctx, "SELECT coalesce(session,'') FROM outbox WHERE room=? AND id=? AND kind!='mention'", r.Key, id).Scan(&discardSession); err == nil {
+		cardTitle = g.replyCardTitle(r, discardSession)
 	}
 	err := g.store.Transaction(ctx, func(tx *sql.Tx) error {
 		var session, state string
@@ -284,7 +294,7 @@ func (g *Gateway) discardOutput(ctx context.Context, r core.Room, id, actor stri
 			result.IDs = append(result.IDs, v.id)
 		}
 		for _, output := range result.IDs {
-			_, status, err := g.closeDiscardedOutputTx(ctx, tx, output, r, "")
+			_, status, err := g.closeDiscardedOutputTx(ctx, tx, output, r, "", cardTitle)
 			if err != nil {
 				return err
 			}
@@ -316,9 +326,16 @@ func (g *Gateway) discardOutput(ctx context.Context, r core.Room, id, actor stri
 func (g *Gateway) closeDiscardedOutput(ctx context.Context, id string, r core.Room, lateTarget string) (bool, error) {
 	var discarded bool
 	var status string
+	// Resolve the title before the transaction: the store uses one connection,
+	// so reading sessions inside it would wait on itself.
+	cardTitle := g.cardTitle()
+	var session string
+	if err := g.store.DB.QueryRowContext(ctx, `SELECT coalesce(session,'') FROM outbox WHERE id=? AND room=?`, id, r.Key).Scan(&session); err == nil {
+		cardTitle = g.replyCardTitle(r, session)
+	}
 	err := g.store.Transaction(ctx, func(tx *sql.Tx) error {
 		var err error
-		discarded, status, err = g.closeDiscardedOutputTx(ctx, tx, id, r, lateTarget)
+		discarded, status, err = g.closeDiscardedOutputTx(ctx, tx, id, r, lateTarget, cardTitle)
 		return err
 	})
 	if err == nil && status != "" && !g.isClosing() {
@@ -327,7 +344,7 @@ func (g *Gateway) closeDiscardedOutput(ctx context.Context, id string, r core.Ro
 	return discarded, err
 }
 
-func (g *Gateway) closeDiscardedOutputTx(ctx context.Context, tx *sql.Tx, id string, r core.Room, lateTarget string) (bool, string, error) {
+func (g *Gateway) closeDiscardedOutputTx(ctx context.Context, tx *sql.Tx, id string, r core.Room, lateTarget, cardTitle string) (bool, string, error) {
 	var state, session, raw, detail string
 	var target, reply, thread sql.NullString
 	err := tx.QueryRowContext(ctx, `SELECT o.state,o.session,o.target,o.reply_to,o.thread_id,o.origins,d.detail FROM outbox o JOIN operator_decisions d ON d.kind='output' AND d.id=o.id AND d.decision='discard' WHERE o.id=? AND o.room=?`, id, r.Key).Scan(&state, &session, &target, &reply, &thread, &raw, &detail)
@@ -371,7 +388,7 @@ func (g *Gateway) closeDiscardedOutputTx(ctx context.Context, tx *sql.Tx, id str
 		}
 		const text = "本轮交付已由维护者明确放弃；没有确认完整送达，也不标记 Done。原生任务按原有生命周期继续，已发出的消息不会被撤回。"
 		card := DisplayCard("已放弃交付 · 未确认完成", text)
-		card = setReplyCardStatus(card, g.cardTitle(), "已放弃交付 · 未确认完成", "grey")
+		card = setReplyCardStatus(card, cardTitle, "已放弃交付 · 未确认完成", "grey")
 		card["config"] = core.Args{"streaming_mode": false, "summary": core.Args{"content": text}}
 		status, err = g.saveOutput(tx, r, session, text, false, target.String, reply.String, thread.String, card, who, "", "", "status", "pending")
 		if err != nil {
@@ -397,12 +414,19 @@ func (g *Gateway) acknowledgePreviewTarget(ctx context.Context, id string, r cor
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var status string
+	// Resolve the title before the transaction: the store uses one connection,
+	// so reading sessions inside it would wait on itself.
+	cardTitle := g.cardTitle()
+	var ackSession string
+	if err := g.store.DB.QueryRowContext(ctx, "SELECT coalesce(session,'') FROM outbox WHERE id=? AND room=?", id, r.Key).Scan(&ackSession); err == nil {
+		cardTitle = g.replyCardTitle(r, ackSession)
+	}
 	err := g.store.Transaction(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE outbox SET target=? WHERE id=? AND room=? AND (target IS NULL OR target=?) AND (state='preparing' OR (state='cancelled' AND EXISTS(SELECT 1 FROM operator_decisions d WHERE d.kind='output' AND d.id=outbox.id AND d.decision='discard')))`, target, id, r.Key, target)
 		if err != nil {
 			return err
 		}
-		_, status, err = g.closeDiscardedOutputTx(ctx, tx, id, r, target)
+		_, status, err = g.closeDiscardedOutputTx(ctx, tx, id, r, target, cardTitle)
 		return err
 	})
 	if err == nil && status != "" && !g.isClosing() {

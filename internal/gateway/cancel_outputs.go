@@ -13,6 +13,9 @@ import (
 // has finished. The cancellation and durable same-card status are atomic;
 // already-issued requests can still arrive, so the notice makes no recall claim.
 func (g *Gateway) cancelPendingOutputs(room core.Room, session string) error {
+	// Resolve the title before opening the transaction: the store uses one
+	// connection, so reading sessions inside it would wait on itself.
+	cardTitle := g.replyCardTitle(room, session)
 	var created []string
 	err := g.store.Transaction(context.Background(), func(tx *sql.Tx) error {
 		rows, err := tx.Query(`SELECT target,text,card,reply_to,thread_id,origins FROM outbox
@@ -66,7 +69,7 @@ func (g *Gateway) cancelPendingOutputs(room core.Room, session string) error {
 					continue
 				}
 			}
-			card = cancelledOutputCardTitle(g.cardTitle(), card, output.text)
+			card = cancelledOutputCardTitle(cardTitle, card, output.text)
 			id, err := g.saveOutput(tx, room, session, output.text, false, output.target, output.reply.String, output.thread.String, card, who, "", "", "status", "pending")
 			if err != nil {
 				return err
