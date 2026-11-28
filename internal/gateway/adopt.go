@@ -15,9 +15,12 @@ import (
 const (
 	adoptedPendingTTL = 2 * time.Minute
 
-	adoptedHolderNotice    = "本地终端仍在使用该会话，这条消息已排队；终端退出后会自动继续。"
-	adoptedPendingNotice   = "该话题对应的本地会话认领尚未完成，暂不能启动模型。认领完成后请在本话题重新发送这条消息；不要重复发起认领。"
-	adoptedUncertainNotice = "该话题对应的本地会话认领结果未确认，暂不能启动模型。请按根消息 %s 核查后再处理；不会自动重发。"
+	adoptedHolderNotice = "本地终端仍在使用该会话，这条消息已排队；终端退出后会自动继续。"
+	// adoptedHolderNoRelayNotice is used when the terminal is alive but its
+	// relay credential is unknown, so the message cannot reach it yet.
+	adoptedHolderNoRelayNotice = "本地终端仍在使用该会话，但尚未登记转递，这条消息已排队，网关不会另起会话。在终端里执行一次 feishu-bot notify 即可恢复转递；终端退出后排队消息会自动继续。"
+	adoptedPendingNotice       = "该话题对应的本地会话认领尚未完成，暂不能启动模型。认领完成后请在本话题重新发送这条消息；不要重复发起认领。"
+	adoptedUncertainNotice     = "该话题对应的本地会话认领结果未确认，暂不能启动模型。请按根消息 %s 核查后再处理；不会自动重发。"
 )
 
 // adoptedRecord resolves the durable adoption behind one inbound DM topic
@@ -186,6 +189,14 @@ func (g *Gateway) holderFor(room core.Room, sessionID string) (store.AdoptedTopi
 		return store.AdoptedTopic{}, false
 	}
 	if g.holderAlive(record) {
+		// A live holder whose relay endpoint is unknown (for example after a
+		// gateway restart dropped it) gets one cached rediscovery so forwarding
+		// can resume without the owner re-running notify.
+		if _, ok := g.endpointFor(room.Key); !ok {
+			if holder, found := g.discoverAdoptedHolder(record); found && holder.relay() && holder.PID == record.HolderPID {
+				g.setAdoptEndpoint(room.Key, adoptEndpoint{Socket: holder.Socket, Token: holder.Token, Native: record.Native})
+			}
+		}
 		return record, true
 	}
 	// The terminal may have restarted without calling attach/notify again.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +24,11 @@ type liveHolder struct {
 	Socket  string
 	Token   string
 }
+
+// relay reports whether the discovered terminal can receive forwarded topic
+// messages. A live terminal without a relay credential still owns the session:
+// the gateway queues its input but must never start a second writer.
+func (h liveHolder) relay() bool { return h.Socket != "" && h.Token != "" }
 
 type holderDiscovery struct {
 	at     time.Time
@@ -91,25 +97,49 @@ func discoverLiveHolder(native string, env func(int) map[string]string) (liveHol
 	if !found {
 		return liveHolder{}, false
 	}
-	values := env(best.PID)
-	socket := strings.TrimSpace(values["CLAUDE_CODE_MESSAGING_SOCKET"])
-	if socket == "" {
-		socket = strings.TrimSpace(best.MessagingSocket)
-	}
-	token := strings.TrimSpace(values["CLAUDE_CODE_MESSAGING_TOKEN"])
-	if socket == "" || token == "" {
-		// Without both values the gateway cannot deliver, so a discovered
-		// process is not a usable relay.
-		return liveHolder{}, false
+	socket := strings.TrimSpace(best.MessagingSocket)
+	token := ""
+	if values := env(best.PID); values != nil {
+		if value := strings.TrimSpace(values["CLAUDE_CODE_MESSAGING_SOCKET"]); value != "" && (socket == "" || value == socket) {
+			socket = value
+			token = strings.TrimSpace(values["CLAUDE_CODE_MESSAGING_TOKEN"])
+		}
 	}
 	started, _ := process.StartTime(best.PID)
-	return liveHolder{PID: best.PID, Started: started, Socket: socket, Token: token}, true
+	holder := liveHolder{PID: best.PID, Started: started}
+	if socket != "" && token != "" {
+		holder.Socket, holder.Token = socket, token
+	}
+	// The process is alive, interactive and resumes this native session. It is
+	// the holder whether or not its relay credential could be read.
+	return holder, true
 }
 
-// readProcessEnvironment returns the process environment on Linux, where the
-// gateway and the terminal run as the same user. Other platforms yield no
-// values; discovery then falls back to the stored holder.
+// readProcessEnvironment returns the relay variables of a terminal on Linux,
+// where the gateway and the terminal run as the same user. Claude Code exports
+// them to its children rather than to its own environment, so a value missing
+// from the process itself is read from a direct child whose socket matches;
+// a child with another socket belongs to a nested session and is ignored.
+// Other platforms yield no values, which leaves the holder without a relay.
 func readProcessEnvironment(pid int) map[string]string {
+	values := relayEnvironment(pid)
+	if values["CLAUDE_CODE_MESSAGING_TOKEN"] != "" {
+		return values
+	}
+	for _, child := range childProcesses(pid) {
+		found := relayEnvironment(child)
+		if found["CLAUDE_CODE_MESSAGING_TOKEN"] == "" || found["CLAUDE_CODE_MESSAGING_SOCKET"] == "" {
+			continue
+		}
+		if socket := values["CLAUDE_CODE_MESSAGING_SOCKET"]; socket != "" && socket != found["CLAUDE_CODE_MESSAGING_SOCKET"] {
+			continue
+		}
+		return found
+	}
+	return values
+}
+
+func relayEnvironment(pid int) map[string]string {
 	values := map[string]string{}
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
 	if err != nil {
@@ -124,6 +154,39 @@ func readProcessEnvironment(pid int) map[string]string {
 	return values
 }
 
+// childProcesses lists direct children of pid from /proc. The parent PID is
+// the field after the parenthesised command name, which may itself contain
+// spaces or parentheses.
+func childProcesses(pid int) []int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	children := []int{}
+	for _, entry := range entries {
+		child, err := strconv.Atoi(entry.Name())
+		if err != nil || child == pid {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		end := strings.LastIndexByte(string(data), ')')
+		if end < 0 {
+			continue
+		}
+		fields := strings.Fields(string(data)[end+1:])
+		if len(fields) < 2 {
+			continue
+		}
+		if parent, err := strconv.Atoi(fields[1]); err == nil && parent == pid {
+			children = append(children, child)
+		}
+	}
+	return children
+}
+
 // adoptDiscoveredHolder records a discovered terminal as the holder and
 // restores its relay endpoint, so the next message is forwarded instead of
 // starting a gateway worker. The caller must hold the room input lock.
@@ -131,9 +194,11 @@ func (g *Gateway) adoptDiscoveredHolder(roomKey string, record store.AdoptedTopi
 	if err := g.store.UpdateAdoptionHolder(record.Native, holder.PID, holder.Started); err != nil {
 		return store.AdoptedTopic{}, false
 	}
-	g.setAdoptEndpoint(roomKey, adoptEndpoint{Socket: holder.Socket, Token: holder.Token, Native: record.Native})
+	if holder.relay() {
+		g.setAdoptEndpoint(roomKey, adoptEndpoint{Socket: holder.Socket, Token: holder.Token, Native: record.Native})
+	}
 	g.clearAdoptNotice(roomKey)
-	g.audit(roomKey, "adopted_holder_discovered", map[string]any{"native": record.Native, "pid": holder.PID})
+	g.audit(roomKey, "adopted_holder_discovered", map[string]any{"native": record.Native, "pid": holder.PID, "relay": holder.relay()})
 	fresh, found, err := g.store.AdoptedTopicByRoom(roomKey)
 	if err != nil || !found {
 		return store.AdoptedTopic{}, false

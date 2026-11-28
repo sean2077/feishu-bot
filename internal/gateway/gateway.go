@@ -707,7 +707,11 @@ func (g *Gateway) Message(ctx context.Context, original core.Message) error {
 		// The local terminal still owns this native session. Queue the input but
 		// never start a second writer; dispatch is also gated as a safety net.
 		g.acceptReceipt(room, session.ID, m)
-		g.notifyAdoptOnce("holder:"+room.Key, room, adoptedHolderNotice, &m)
+		notice := adoptedHolderNotice
+		if endpoint, ok := g.endpointFor(room.Key); !ok || endpoint.Socket == "" || endpoint.Token == "" {
+			notice = adoptedHolderNoRelayNotice
+		}
+		g.notifyAdoptOnce("holder:"+room.Key, room, notice, &m)
 		return nil
 	}
 	g.acceptReceipt(room, session.ID, m)

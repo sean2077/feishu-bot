@@ -243,8 +243,9 @@ func (g *Gateway) existingAdoption(ctx context.Context, req core.AttachRequest, 
 			return core.AttachResult{}, errors.New("该话题已切换到其他会话；请在话题内用 /resume 选择原会话后再认领")
 		}
 		// Re-attaching a local terminal is a second writer. Refuse while the
-		// gateway room still has a live worker, queued input, unfinished output,
-		// action or approval; the user must /stop first.
+		// gateway room still has a running worker, queued input, unfinished
+		// output, action or approval; the user must /stop first. An idle warm
+		// worker is retired instead of refusing.
 		inputUnlock, err := g.inputLocks.lockContext(ctx, record.Room)
 		if err != nil {
 			return core.AttachResult{}, err
@@ -255,7 +256,13 @@ func (g *Gateway) existingAdoption(ctx context.Context, req core.AttachRequest, 
 			return core.AttachResult{}, err
 		}
 		defer dispatchUnlock()
-		if reason, busyErr := g.adoptedRoomBusy(record); busyErr != nil {
+		reason, busyErr := g.adoptedRoomBusy(record)
+		if busyErr == nil && reason == "worker_active" && g.releaseIdleAdoptedWorker(ctx, record.Room) {
+			// Only a confirmed idle warm worker is retired; a running turn still
+			// requires /stop.
+			reason, busyErr = g.adoptedRoomBusy(record)
+		}
+		if busyErr != nil {
 			return core.AttachResult{}, busyErr
 		} else if reason != "" {
 			g.audit(record.Room, "adopt_reattach_rejected", core.Args{"native": record.Native, "user": req.User, "reason": reason})
