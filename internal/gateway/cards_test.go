@@ -163,7 +163,7 @@ func replyCardStatus(t *testing.T, card core.Args) (text, color string) {
 func TestReplyCardUsesCompactStatusRowAndCollapsedThinking(t *testing.T) {
 	card := replyCard("处理中", "", []string{"first", "second", "third"}, 5, false, replyDetails{Model: "example-model"}, time.Second, true)
 	status, color := replyCardStatus(t, card)
-	if status != "● 思考中" || color != "blue" {
+	if status != "思考中" || color != "blue" {
 		t.Fatalf("status = %q/%q, want 思考中/blue", status, color)
 	}
 	elements, _ := argsOf(card["body"])["elements"].([]any)
@@ -235,12 +235,12 @@ func TestReplyCardStatusColors(t *testing.T) {
 		final, success                             bool
 		total                                      int
 	}{
-		{"processing", "处理中", "● 处理中", "blue", "loading_outlined", false, true, 0},
-		{"thinking", "处理中", "● 思考中", "blue", "loading_outlined", false, true, 1},
-		{"waiting", "等待审批", "● 等待审批", "orange", "alarm-clock_outlined", false, true, 0},
-		{"answered", "回复", "● 已回复", "green", "succeed_filled", true, true, 0},
-		{"failed", "执行失败", "● 执行失败", "red", "error_filled", true, false, 0},
-		{"stopped", "已停止", "● 已停止", "grey", "stop_outlined", true, false, 0},
+		{"processing", "处理中", "处理中", "blue", "loading_outlined", false, true, 0},
+		{"thinking", "处理中", "思考中", "blue", "loading_outlined", false, true, 1},
+		{"waiting", "等待审批", "等待审批", "orange", "alarm-clock_outlined", false, true, 0},
+		{"answered", "回复", "已回复", "green", "succeed_filled", true, true, 0},
+		{"failed", "执行失败", "执行失败", "red", "error_filled", true, false, 0},
+		{"stopped", "已停止", "已停止", "grey", "stop_outlined", true, false, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -359,7 +359,7 @@ func TestConfigurableCardTitleAndLegacyRow(t *testing.T) {
 	if text := jsonText(escaped); !strings.Contains(text, `A\\*B\\_\\[C\\]`) {
 		t.Fatalf("markdown was not escaped: %s", text)
 	}
-	legacy := replyStatusRow(defaultCardTitle, replyDoneText, "green", nil)
+	legacy := replyStatusRowContent(defaultCardTitle, legacyReplyStatusContent(replyDoneText), "green", nil)
 	delete(legacy, "element_id")
 	if !legacyReplyStatusRow(legacy) {
 		t.Fatal("legacy status row was not pinned to the default title")

@@ -119,7 +119,8 @@ func replyCardDone(card core.Args) bool {
 		if len(right) != 1 {
 			continue
 		}
-		return stringArg(argsOf(argsOf(right[0])["text"]), "content") == replyStatusContent(replyDoneText)
+		content := stringArg(argsOf(argsOf(right[0])["text"]), "content")
+		return content == replyStatusContent(replyDoneText) || content == legacyReplyStatusContent(replyDoneText)
 	}
 	return false
 }

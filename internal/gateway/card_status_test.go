@@ -78,7 +78,7 @@ func TestDeliveryStatusUpdatesSavedCardFormats(t *testing.T) {
 			check := func(card core.Args, text, color string) {
 				t.Helper()
 				gotText, gotColor := replyCardStatus(t, card)
-				if gotText != "● "+text || gotColor != color {
+				if gotText != text || gotColor != color {
 					t.Fatalf("visible status = %q/%q, want %q/%q", gotText, gotColor, text, color)
 				}
 				wire := jsonText(card)
@@ -123,7 +123,7 @@ func TestStatusCompatibilityPreservesCustomElements(t *testing.T) {
 	want := jsonText(custom)
 	closed := cancelledOutputCard(card, "保存的完整正文")
 	gotText, gotColor := replyCardStatus(t, closed)
-	if gotText != "● 已停止 · 交付取消" || gotColor != "grey" {
+	if gotText != "已停止 · 交付取消" || gotColor != "grey" {
 		t.Fatal("custom card did not get an explicit cancellation status")
 	}
 	count := 0

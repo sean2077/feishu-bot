@@ -112,7 +112,10 @@ func replyCard(title, answer string, thinking []string, total int, final bool, d
 // shared value instead of duplicating the display wording.
 const replyDoneText = "已回复"
 
-func replyStatusContent(text string) string { return "● " + text }
+// The status row already carries a state icon, so the text needs no bullet.
+// legacyReplyStatusContent keeps the first compact-card release recognisable.
+func replyStatusContent(text string) string       { return text }
+func legacyReplyStatusContent(text string) string { return "● " + text }
 
 // replyStatus turns the internal turn title into the compact status label shown
 // at the top of the card. The color carries the same state the header template
@@ -252,7 +255,11 @@ func replyStatusIcon(text, color string, final, success bool, d replyDetails) co
 }
 
 func replyStatusRow(cardTitle, text, color string, icon core.Args) core.Args {
-	status := core.Args{"tag": "div", "text": core.Args{"tag": "plain_text", "text_size": "notation", "text_color": color, "content": replyStatusContent(text)}}
+	return replyStatusRowContent(cardTitle, replyStatusContent(text), color, icon)
+}
+
+func replyStatusRowContent(cardTitle, content, color string, icon core.Args) core.Args {
+	status := core.Args{"tag": "div", "text": core.Args{"tag": "plain_text", "text_size": "notation", "text_color": color, "content": content}}
 	if len(icon) > 0 {
 		status["icon"] = icon
 	}
@@ -312,7 +319,7 @@ func legacyReplyStatusRow(row core.Args) bool {
 	if !strings.HasPrefix(label, "● ") {
 		return false
 	}
-	expected := replyStatusRow(defaultCardTitle, strings.TrimPrefix(label, "● "), stringArg(text, "text_color"), nil)
+	expected := replyStatusRowContent(defaultCardTitle, label, stringArg(text, "text_color"), nil)
 	delete(expected, "element_id")
 	return jsonText(row) == jsonText(expected)
 }
