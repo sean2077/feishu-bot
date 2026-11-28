@@ -30,6 +30,13 @@ func profileSelection(c core.Config, project core.Project, sessionProfile string
 	return selection
 }
 
+func modelSourceLabel(source string) string {
+	if source == "transcript" {
+		return "本地会话 transcript"
+	}
+	return profileSourceLabel(source)
+}
+
 func profileSourceLabel(source string) string {
 	switch source {
 	case "session":
@@ -41,16 +48,10 @@ func profileSourceLabel(source string) string {
 	}
 }
 
-func modelSourceLabel(source string) string {
-	if source == "transcript" {
-		return "本地会话 transcript"
-	}
-	return profileSourceLabel(source)
-}
-
 // roomModelSelection reports the model the next launch would use and where it
-// comes from. Only an adopted session without an explicit profile uses the
-// transcript's last assistant model.
+// comes from. An adopted topic without an explicit profile resumes with the
+// terminal's own Claude Code configuration, so its transcript model is the one
+// that will run.
 func (g *Gateway) roomModelSelection(r core.Room, project core.Project, sessionID, profile string) (string, string) {
 	if model, ok := g.adoptedTranscriptModel(r, sessionID, profile); ok {
 		return model, "transcript"

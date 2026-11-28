@@ -192,6 +192,8 @@ type Gateway struct {
 	otherBotMu                                                   sync.Mutex
 	otherBotRounds                                               map[string]otherBotRound
 	adoptNotice                                                  map[string]bool
+	discoverMu                                                   sync.Mutex
+	discoverCache                                                map[string]holderDiscovery
 	adoptLocks                                                   keyedLocks
 	adoptEndpoints                                               map[string]adoptEndpoint
 	adoptSender                                                  func(context.Context, string, string, string) (native.InboxOutcome, error)
@@ -209,7 +211,7 @@ type Gateway struct {
 func New(c core.Config, st *store.Store, tr core.Transport, factory core.WorkerFactory, log core.Logger) *Gateway {
 	ctx, cancel := context.WithCancel(context.Background())
 	g := &Gateway{config: c, store: st, transport: tr, factory: factory, logger: log, ctx: ctx, cancel: cancel,
-		actions: map[string]*actionExecution{}, actionRunner: runActionCommand, slots: map[string]*slot{}, rates: map[string][]int64{}, waiting: map[string]bool{}, profileWait: map[string]string{}, launchFailure: map[string]map[string]bool{}, wakes: map[string]*dispatchWake{}, imageTimers: map[string]imageWake{}, outActive: map[string]bool{}, outCursor: map[string]outputCursor{}, stopBlocked: map[string]bool{}, identityLost: map[string]bool{}, stopHeld: map[string]int{}, receiptActive: map[string]*dispatchWake{}, approvals: map[string]*approval{}, otherBotRounds: map[string]otherBotRound{}, adoptNotice: map[string]bool{}, adoptEndpoints: map[string]adoptEndpoint{}, retryConfirm: map[string]int64{}, exportFailures: map[string]string{}}
+		actions: map[string]*actionExecution{}, actionRunner: runActionCommand, slots: map[string]*slot{}, rates: map[string][]int64{}, waiting: map[string]bool{}, profileWait: map[string]string{}, launchFailure: map[string]map[string]bool{}, wakes: map[string]*dispatchWake{}, imageTimers: map[string]imageWake{}, outActive: map[string]bool{}, outCursor: map[string]outputCursor{}, stopBlocked: map[string]bool{}, identityLost: map[string]bool{}, stopHeld: map[string]int{}, receiptActive: map[string]*dispatchWake{}, approvals: map[string]*approval{}, otherBotRounds: map[string]otherBotRound{}, adoptNotice: map[string]bool{}, discoverCache: map[string]holderDiscovery{}, adoptEndpoints: map[string]adoptEndpoint{}, retryConfirm: map[string]int64{}, exportFailures: map[string]string{}}
 	g.adoptSender = native.SendInbox
 	g.exeLookup = exec.LookPath
 	if exe, err := os.Executable(); err == nil {
@@ -705,7 +707,11 @@ func (g *Gateway) Message(ctx context.Context, original core.Message) error {
 		// The local terminal still owns this native session. Queue the input but
 		// never start a second writer; dispatch is also gated as a safety net.
 		g.acceptReceipt(room, session.ID, m)
-		g.notifyAdoptOnce("holder:"+room.Key, room, adoptedHolderNotice, &m)
+		notice := adoptedHolderNotice
+		if endpoint, ok := g.endpointFor(room.Key); !ok || endpoint.Socket == "" || endpoint.Token == "" {
+			notice = adoptedHolderNoRelayNotice
+		}
+		g.notifyAdoptOnce("holder:"+room.Key, room, notice, &m)
 		return nil
 	}
 	g.acceptReceipt(room, session.ID, m)
@@ -1021,8 +1027,11 @@ func (g *Gateway) reserve(r core.Room) (*slot, error) {
 	if e = g.sessionProfile(&ss); e != nil {
 		return nil, e
 	}
-	if model, ok := g.adoptedTranscriptModel(r, ss.ID, ss.Profile); ok {
-		ss.ModelOverride = model
+	if g.adoptedNativeModel(r, ss.ID, ss.Profile) {
+		ss.NativeModel = true
+		if record, found, recordErr := g.store.AdoptedTopicByRoom(r.Key); recordErr == nil && found {
+			ss.NativeSettings, ss.NativeEffort, ss.NativeModelArg = record.SettingsPath, record.Effort, record.ModelArg
+		}
 	}
 	ctx, cancel := context.WithCancel(g.ctx)
 	s := &slot{room: r, session: ss, ctx: ctx, cancel: cancel, live: true, workerReady: make(chan struct{}), background: -1, lastActivity: time.Now().UnixMilli(), deliveries: map[string]core.Delivery{}, inputGroups: map[string][]string{}, accepted: map[string]bool{}, renders: map[string]*render{}, replyAnchors: map[string]core.Delivery{}, requests: map[string]bool{}}

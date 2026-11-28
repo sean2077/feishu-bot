@@ -226,7 +226,14 @@ func (g *Gateway) registerNotifyHolder(ctx context.Context, record store.Adopted
 		return []string{"未登记本地转递：等待话题派发锁失败"}
 	}
 	defer dispatchUnlock()
-	if reason, busyErr := g.adoptedRoomBusy(record); busyErr != nil {
+	reason, busyErr := g.adoptedRoomBusy(record)
+	if busyErr == nil && reason == "worker_active" && g.releaseIdleAdoptedWorker(ctx, record.Room) {
+		// A warm but idle gateway worker is not using the topic. Retire it so the
+		// terminal can take over; without this every notify after one gateway
+		// turn would be refused until the owner sent /stop.
+		reason, busyErr = g.adoptedRoomBusy(record)
+	}
+	if busyErr != nil {
 		return []string{"未登记本地转递：话题状态读取失败"}
 	} else if reason != "" {
 		return []string{"网关正在使用该话题，未登记本地转递；如需本机接管，请先在话题内 /stop 后重新 notify"}
@@ -251,18 +258,30 @@ func (g *Gateway) registerNotifyHolder(ctx context.Context, record store.Adopted
 	return nil
 }
 
+// releaseIdleAdoptedWorker stops the room's gateway worker only when it is
+// confirmed idle: no turn, background work, request, delivery, queued input or
+// approval. The caller holds the room input and dispatch locks, which exclude a
+// new input or worker start for this room while the release runs. The native
+// history is kept; only the process is reclaimed.
+func (g *Gateway) releaseIdleAdoptedWorker(ctx context.Context, roomKey string) bool {
+	s := g.getSlot(roomKey)
+	if s == nil || !g.reclaimable(s) {
+		return false
+	}
+	if !g.releaseIdle(ctx, s) {
+		return false
+	}
+	g.audit(roomKey, "adopted_worker_released_for_terminal", core.Args{"session": s.session.ID})
+	return true
+}
+
 func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, title, summary string) core.NotifyResult {
-	work, model, bad := g.notifyWork(req, "")
+	work, _, bad := g.notifyWork(req, "")
 	if bad != nil {
 		return core.NotifyResult{OK: false, Error: bad}
 	}
-	dm, _ := g.config.DM(req.User)
-	project, _ := g.config.Project(dm.ProjectID)
 	name := adoptDisplayName(req.SessionName, req.Native)
 	warnings := []string{}
-	if warning := adoptedModelWarning(g.gatewayModel(project), model); warning != "" {
-		warnings = append(warnings, warning)
-	}
 	record, created, err := g.store.BeginAdoption(req.Native, req.User, work, req.HolderPID, req.HolderStarted)
 	if err != nil {
 		if errors.Is(err, store.ErrNativeClaimed) {
@@ -270,6 +289,7 @@ func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, titl
 		}
 		return notifyFailure(core.NotifyErrorInvalidRequest, "认领意图写入失败")
 	}
+	g.recordAdoptLaunch(req.Native)
 	if !created {
 		return existingNotifyResult(record)
 	}

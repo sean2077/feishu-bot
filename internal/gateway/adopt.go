@@ -15,9 +15,12 @@ import (
 const (
 	adoptedPendingTTL = 2 * time.Minute
 
-	adoptedHolderNotice    = "本地终端仍在使用该会话，这条消息已排队；终端退出后会自动继续。"
-	adoptedPendingNotice   = "该话题对应的本地会话认领尚未完成，暂不能启动模型。认领完成后请在本话题重新发送这条消息；不要重复发起认领。"
-	adoptedUncertainNotice = "该话题对应的本地会话认领结果未确认，暂不能启动模型。请按根消息 %s 核查后再处理；不会自动重发。"
+	adoptedHolderNotice = "本地终端仍在使用该会话，这条消息已排队；终端退出后会自动继续。"
+	// adoptedHolderNoRelayNotice is used when the terminal is alive but its
+	// relay credential is unknown, so the message cannot reach it yet.
+	adoptedHolderNoRelayNotice = "本地终端仍在使用该会话，但尚未登记转递，这条消息已排队，网关不会另起会话。在终端里执行一次 feishu-bot notify 即可恢复转递；终端退出后排队消息会自动继续。"
+	adoptedPendingNotice       = "该话题对应的本地会话认领尚未完成，暂不能启动模型。认领完成后请在本话题重新发送这条消息；不要重复发起认领。"
+	adoptedUncertainNotice     = "该话题对应的本地会话认领结果未确认，暂不能启动模型。请按根消息 %s 核查后再处理；不会自动重发。"
 )
 
 // adoptedRecord resolves the durable adoption behind one inbound DM topic
@@ -186,7 +189,23 @@ func (g *Gateway) holderFor(room core.Room, sessionID string) (store.AdoptedTopi
 		return store.AdoptedTopic{}, false
 	}
 	if g.holderAlive(record) {
+		// A live holder whose relay endpoint is unknown (for example after a
+		// gateway restart dropped it) gets one cached rediscovery so forwarding
+		// can resume without the owner re-running notify.
+		if _, ok := g.endpointFor(room.Key); !ok {
+			if holder, found := g.discoverAdoptedHolder(record); found && holder.relay() && holder.PID == record.HolderPID {
+				g.setAdoptEndpoint(room.Key, adoptEndpoint{Socket: holder.Socket, Token: holder.Token, Native: record.Native})
+			}
+		}
 		return record, true
+	}
+	// The terminal may have restarted without calling attach/notify again.
+	// Rediscover it before giving up on forwarding; the scan is cached and only
+	// runs while the stored holder is missing or dead.
+	if holder, found := g.discoverAdoptedHolder(record); found {
+		if fresh, ok := g.adoptDiscoveredHolder(room.Key, record, holder); ok {
+			return fresh, true
+		}
 	}
 	if record.HolderPID > 0 {
 		cleared, err := g.store.ClearAdoptionHolder(record.Native, record.HolderPID, record.HolderStarted)
@@ -487,36 +506,32 @@ func (g *Gateway) releaseDeadHolder(native string) (string, bool) {
 	return record.Room, true
 }
 
-// adoptedModelWarning explains the model the gateway will use after the local
-// holder exits. It stays silent when the transcript has no model or matches the
-// gateway's model.
-func adoptedModelWarning(gatewayModel, transcriptModel string) string {
-	transcriptModel = strings.TrimSpace(transcriptModel)
-	if !core.ValidModelIdentifier(transcriptModel) {
-		return ""
-	}
-	normalize := func(value string) string {
-		if at := strings.LastIndexByte(value, '['); at >= 0 && len(value) > at+1 && value[len(value)-1] == ']' {
-			return value[:at]
-		}
-		return value
-	}
-	if normalize(gatewayModel) == normalize(transcriptModel) {
-		return ""
-	}
-	return "终端退出后将沿用 " + transcriptModel + " 续接。"
-}
-
-// adoptedTranscriptModel returns the last assistant model recorded in the
-// adopted session's transcript. It applies only when the room still selects
-// that adopted session and the user has not explicitly selected a model
-// profile; every other launch keeps the project/deployment model.
-func (g *Gateway) adoptedTranscriptModel(r core.Room, sessionID, profile string) (string, bool) {
+// adoptedNativeModel reports whether a launch must resume with the terminal's
+// own Claude Code configuration: the same model, parameters and credential it
+// used locally. It applies to the open adopted topic's current session and only
+// while the user has not selected a gateway model profile; every other launch
+// keeps the deployment model.
+func (g *Gateway) adoptedNativeModel(r core.Room, sessionID, profile string) bool {
 	if r.DMUser == "" || r.Thread == "" || r.AdoptedState != store.AdoptedOpen || sessionID == "" || strings.TrimSpace(profile) != "" {
-		return "", false
+		return false
 	}
 	record, found, err := g.store.AdoptedTopicByRoom(r.Key)
 	if err != nil || !found || record.State != store.AdoptedOpen || record.Session != sessionID {
+		return false
+	}
+	project, ok := g.config.Project(r.ProjectID)
+	return ok && project.NativeConfig == "inherit"
+}
+
+// adoptedTranscriptModel returns the last assistant model recorded in the
+// adopted session's transcript. It describes what a native-model launch will
+// use, for /status and reply details; it does not choose the model itself.
+func (g *Gateway) adoptedTranscriptModel(r core.Room, sessionID, profile string) (string, bool) {
+	if !g.adoptedNativeModel(r, sessionID, profile) {
+		return "", false
+	}
+	record, found, err := g.store.AdoptedTopicByRoom(r.Key)
+	if err != nil || !found {
 		return "", false
 	}
 	_, configDir, _, err := workspace.InheritedConfig()

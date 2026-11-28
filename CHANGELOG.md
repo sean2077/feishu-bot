@@ -2,6 +2,10 @@
 
 ## Unreleased — Go 原生网关
 
+- 修正认领话题在终端仍存活时被网关另起会话接管：Claude Code 只把 inbox 凭据导出给子进程，终端进程自身环境里没有，此前发现逻辑因此总拿不到凭据，网关随即用同一 native session 启动自己的 worker，形成两个写入者。现在找到存活的 `cli` 终端即视为 holder：输入排队、绝不启动第二个写入者；inbox 凭据先读进程自身环境，缺失时从 socket 与注册表一致的直接子进程读取（Linux）。仍取不到凭据时话题提示在终端执行一次 `notify` 恢复转递。已登记 holder 存活但 endpoint 丢失（如网关重启）时也会按同一方式补回。
+- `notify`／重新 `attach` 不再被空闲的网关 worker 挡住：网关处理过一轮话题消息后，其原生进程按空闲复用保留，此前每次 `notify` 都因 `worker_active` 返回“网关正在使用该话题”警告、终端永远接不回转递。现在只回收确认空闲的 worker（无运行中轮次、后台任务、请求、交付、排队输入或审批，保留原生历史）后登记终端；有运行中的任务时仍要求 `/stop`。
+- 认领话题自动恢复重进的本地终端：登记的 holder 缺失或死亡时，网关从 `<CLAUDE_CONFIG_DIR>/sessions` 查找同一 native session、仍存活且 `entrypoint` 为 `cli` 的进程（排除网关自己的 SDK worker），恢复 holder 与转递 endpoint，把话题消息继续送到终端，而不是立即由网关接管。扫描只在 holder 不可用时执行，结果缓存 30 秒。
+- 修正认领话题的续接身份：终端退出后，未显式选择 `/model` 的认领会话按终端会话的原生 Claude Code 配置续接——同一模型、参数和凭据，网关不再向该进程注入自己的模型环境。此前网关沿用 transcript 模型却用网关凭据执行，终端与网关凭据不同时每轮请求都失败（例如终端用 Opus、网关 key 只允许另一家模型）。显式 `/model` 仍切换到网关模型，`/new` 新建会话使用项目模型；`/status` 与回复卡显示 transcript 模型及「本地会话 transcript」来源。继承范围是服务账户的 Claude 配置（`HOME`／`CLAUDE_CONFIG_DIR`），不读取终端启动时临时传入的 `--settings` 或 `--model` 参数。
 - CI 快慢分离：PR 只跑 Ubuntu 与 Windows 各一个 Go 1.27 job 的精简矩阵，缩短等待；push `main` 和手动运行保留完整平台矩阵，部署前仍要求 main 全矩阵全绿。
 
 - 新增 `projects[].autoCompactWindow`（100000–1000000 token，0/缺省保持原生默认）：网关在启动该项目的原生 Claude Code 进程时注入 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`，让原生自动压缩在更低窗口触发；网关不实现自己的压缩策略，也不放宽 `projects[].env` 的保留名规则。

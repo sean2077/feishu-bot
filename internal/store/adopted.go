@@ -65,13 +65,19 @@ type AdoptedTopic struct {
 	// LastActive is the last inbound or outbound topic activity. Zero on rows
 	// written before the column existed; callers fall back to Updated/Created.
 	LastActive int64
+	// SettingsPath, Effort and ModelArg are the terminal session's launch
+	// identity recorded by the local harness. A takeover uses them so the topic
+	// runs exactly like the local session; empty values keep the user defaults.
+	SettingsPath string
+	Effort       string
+	ModelArg     string
 }
 
-const adoptedCols = "native,user,coalesce(room,''),coalesce(session,''),thread,coalesce(root,''),work,coalesce(session_name,''),coalesce(title,''),holder_pid,holder_started,state,created,updated,last_active"
+const adoptedCols = "native,user,coalesce(room,''),coalesce(session,''),thread,coalesce(root,''),work,coalesce(session_name,''),coalesce(title,''),holder_pid,holder_started,state,created,updated,last_active,coalesce(settings_path,''),coalesce(effort,''),coalesce(model_arg,'')"
 
 func adoptedRow(r scanner) (AdoptedTopic, error) {
 	var a AdoptedTopic
-	err := r.Scan(&a.Native, &a.User, &a.Room, &a.Session, &a.Thread, &a.Root, &a.Work, &a.SessionName, &a.Title, &a.HolderPID, &a.HolderStarted, &a.State, &a.Created, &a.Updated, &a.LastActive)
+	err := r.Scan(&a.Native, &a.User, &a.Room, &a.Session, &a.Thread, &a.Root, &a.Work, &a.SessionName, &a.Title, &a.HolderPID, &a.HolderStarted, &a.State, &a.Created, &a.Updated, &a.LastActive, &a.SettingsPath, &a.Effort, &a.ModelArg)
 	return a, err
 }
 
@@ -211,6 +217,15 @@ func (s *Store) BeginAdoption(native, user, work string, holderPID int, holderSt
 		return err
 	})
 	return result, created, err
+}
+
+// SetAdoptionLaunch records how the terminal session was launched. Empty
+// values clear the column, so a later attach with a different launcher is not
+// stuck with stale arguments.
+func (s *Store) SetAdoptionLaunch(native, settingsPath, effort, modelArg string) error {
+	_, err := s.DB.Exec("UPDATE adopted_topics SET settings_path=?,effort=?,model_arg=?,updated=? WHERE native=?",
+		settingsPath, effort, modelArg, time.Now().UnixMilli(), native)
+	return err
 }
 
 // SetAdoptionIdentity records the local session display name and root card
