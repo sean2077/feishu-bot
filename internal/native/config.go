@@ -221,7 +221,11 @@ func privateSettings(w core.Workspace, p core.Project, modelEnv map[string]strin
 }
 func launchArgs(c core.Config, p core.Project, s core.Session, w core.Workspace, settings string) []string {
 	result := []string{"--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool=stdio", "--await-initialize"}
-	if c.Model.Model != "" {
+	if nativeModelLaunch(p, s) {
+		if core.ValidModelIdentifier(s.NativeModelArg) {
+			result = append(result, "--model", s.NativeModelArg)
+		}
+	} else if c.Model.Model != "" {
 		result = append(result, "--model", c.Model.Model)
 	}
 	if s.CCID != "" {

@@ -361,14 +361,12 @@ func (g *Gateway) attach(ctx context.Context, req core.AttachRequest) (core.Atta
 		return core.AttachResult{}, errors.New("本地会话工作目录不在 adoptRoots 内")
 	}
 	warnings := []string{}
-	if warning := adoptedModelWarning(g.gatewayModel(project), transcript.Model); warning != "" {
-		warnings = append(warnings, warning)
-	}
 
 	record, created, err := g.store.BeginAdoption(req.Native, req.User, work, req.HolderPID, req.HolderStarted)
 	if err != nil {
 		return core.AttachResult{}, err
 	}
+	g.recordAdoptLaunch(req.Native)
 	if !created {
 		return g.existingAdoption(ctx, req, record)
 	}

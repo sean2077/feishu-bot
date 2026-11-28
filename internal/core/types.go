@@ -76,9 +76,15 @@ type Session struct {
 	State     string `json:"state"`
 	Profile   string `json:"profile,omitempty"`
 	CreatedAt int64  `json:"createdAt"`
-	// ModelOverride is a runtime-only launch model for an adopted local session.
-	// It is not persisted and is ignored when the user selected a profile.
-	ModelOverride string `json:"-"`
+	// NativeModel marks an adopted session that must resume with the Claude
+	// Code configuration the terminal used: the same model, effort and
+	// credential, not the gateway's model. The three launch fields carry the
+	// settings file, effort and explicit model recorded from that terminal.
+	// All four are runtime-only.
+	NativeModel    bool   `json:"-"`
+	NativeSettings string `json:"-"`
+	NativeEffort   string `json:"-"`
+	NativeModelArg string `json:"-"`
 }
 
 // ValidModelIdentifier reports whether a model string can be passed as one

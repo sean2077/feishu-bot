@@ -252,17 +252,12 @@ func (g *Gateway) registerNotifyHolder(ctx context.Context, record store.Adopted
 }
 
 func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, title, summary string) core.NotifyResult {
-	work, model, bad := g.notifyWork(req, "")
+	work, _, bad := g.notifyWork(req, "")
 	if bad != nil {
 		return core.NotifyResult{OK: false, Error: bad}
 	}
-	dm, _ := g.config.DM(req.User)
-	project, _ := g.config.Project(dm.ProjectID)
 	name := adoptDisplayName(req.SessionName, req.Native)
 	warnings := []string{}
-	if warning := adoptedModelWarning(g.gatewayModel(project), model); warning != "" {
-		warnings = append(warnings, warning)
-	}
 	record, created, err := g.store.BeginAdoption(req.Native, req.User, work, req.HolderPID, req.HolderStarted)
 	if err != nil {
 		if errors.Is(err, store.ErrNativeClaimed) {
@@ -270,6 +265,7 @@ func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, titl
 		}
 		return notifyFailure(core.NotifyErrorInvalidRequest, "认领意图写入失败")
 	}
+	g.recordAdoptLaunch(req.Native)
 	if !created {
 		return existingNotifyResult(record)
 	}

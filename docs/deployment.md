@@ -198,7 +198,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-X github.com/sean2077/feishu-bot/int
 
 `model.baseUrl` 使用 Claude Code 可调用的 Anthropic Messages 兼容地址（对应 `ANTHROPIC_BASE_URL`），`model`／`smallModel` 填实际模型 ID。可直连服务商或兼容网关；不做协议转换，不保证任意兼容模型都具备同样的工具与多模态能力。地址支持路径前缀，末尾 `/v1` 去重，不能包含凭据、查询串或片段。默认要求 HTTPS；`allowHttp` 仅用于明确选择的本地测试。`extraHeaders` 可引用 `env:VARIABLE_NAME`，缺失引用和头注入在运行前拒绝。模型额度与限流由上游控制，`runtime.maxWorkers` 只限制活跃原生进程数。
 
-可选 `model.effort` 指定原生默认 effort；`modelProfiles` 是管理员定义的命名模型配置，只允许 `model`、`smallModel`、`effort`，不能覆盖端点、凭据或工具权限。`projects[].modelProfile` 可指定该项目未显式选择配置时的默认项，值须引用已声明的配置或 `default`，否则配置加载失败；会话显式选择 `default` 会固定使用部署默认，不跟随项目默认。认领话题在未显式选择且可读取 transcript 时使用其最近模型，不跟随项目默认；读取失败才回退。项目默认改变后，未选中配置的会话在下次原生进程启动或续接时切换模型并保留历史。聊天内 `/model` 查看并选择，`/profile` 同义；选择按会话保存，等待安全轮次边界后生效并保持原生 ID。未配置时使用默认模型。effort 支持由原生 CLI／模型服务决定，不用额外提示词模拟推理控制。[配置与行为](usage.md#会话模型配置)
+可选 `model.effort` 指定原生默认 effort；`modelProfiles` 是管理员定义的命名模型配置，只允许 `model`、`smallModel`、`effort`，不能覆盖端点、凭据或工具权限。`projects[].modelProfile` 可指定该项目未显式选择配置时的默认项，值须引用已声明的配置或 `default`，否则配置加载失败；会话显式选择 `default` 会固定使用部署默认，不跟随项目默认。认领话题在未显式选择时沿用终端会话的原生 Claude Code 配置（同一模型、参数和凭据），网关不注入自己的模型环境；显式选择后按会话选择、项目默认、部署默认解析。项目默认改变后，未选中配置的会话在下次原生进程启动或续接时切换模型并保留历史。聊天内 `/model` 查看并选择，`/profile` 同义；选择按会话保存，等待安全轮次边界后生效并保持原生 ID。未配置时使用默认模型。effort 支持由原生 CLI／模型服务决定，不用额外提示词模拟推理控制。[配置与行为](usage.md#会话模型配置)
 
 Go 飞书 HTTP／WebSocket 客户端使用系统证书及 Go 的代理环境规则（`HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`）；原生 Claude 还接收获准的代理和证书环境。为 Go 服务安装的系统 CA 与 Claude 的 `NODE_EXTRA_CA_CERTS` 等配置需要分别验证，不能以一方连接成功推断另一方成功。不要关闭证书校验。
 
@@ -687,7 +687,8 @@ PowerShell 不做该转换，但调用本地程序时使用 `&`；路径仍建�
 - `attach` 等待 30 秒仍未收到结果时会尝试撤回本地请求；撤回成功表示网关尚未开始处理，没有创建话题。若网关已经取走请求（`processing`）则撤回失败，结果仍未确认，按提示核查飞书，不要重复发送。
 - 对已经认领的会话，重新发起认领前必须确认话题空闲。话题里仍有运行中的原生进程、排队／已交出的输入、未完成输出、运行中的操作或审批时，重新认领会被拒绝，需先在话题内 `/stop`。在本机执行 `claude --resume` 之前也必须先 `/stop`；这是本地绕过网关的操作，网关无法阻止两个写入方同时续接同一原生会话。
 - 反向交接回本地终端仍需先停止服务并使用 `session run`；认领话题的会话会按登记 cwd 核对，目录失效时拒绝。
-- 终端退出后，认领会话默认沿用 transcript 最近一条 assistant 消息的 model 续接；用户显式 `/model`（包括显式 `default`）优先，`/new` 新建的会话使用项目模型，`/resume` 回到原会话时恢复 transcript 模型。transcript 模型读取不到时退回项目模型。attach／notify 在模型不一致时只提示「终端退出后将沿用 <model> 续接」。
+- 本地终端退出后重新进入、但没有再次执行 `attach`／`notify` 时，网关在登记的 holder 缺失或已死亡的状态下，会扫描本机 Claude Code 会话注册表（`<CLAUDE_CONFIG_DIR>/sessions/*.json`），找到同一 native session 且仍存活的 `entrypoint: "cli"` 进程后恢复 holder 与转递 endpoint，把话题消息继续送到该终端；网关自己的 SDK worker 也出现在该注册表中，但不会被当成终端。无法读取 inbox 凭据（Linux 下从进程环境读取；其他平台此路径不可用）或找不到进程时，才进入下面的网关续接路径。该扫描只在 holder 不可用时执行，结果缓存 30 秒，终端正常持有期间不扫描。
+- 终端退出后，认领会话用终端会话的原生 Claude Code 配置续接，原生会话 ID 和历史不变：同一模型、参数和凭据。网关在这些启动中不注入 `ANTHROPIC_*` 模型环境，也不传 `--model` 或 effort，原生 CLI 按继承的 `HOME`／`CLAUDE_CONFIG_DIR` 读取用户配置；因此话题与终端行为一致，不需要让网关凭据额外允许终端的模型，也不需要改网关配置。继承范围是服务账户的 Claude 配置，终端启动时临时传入的 `--settings`、`--model` 参数不会被读取。用户显式 `/model`（包括显式 `default`）后切换到网关模型配置；`/new` 新建的会话使用项目模型，`/resume` 回到原会话时恢复原生配置。
 - 如果 transcript 记录的启动路径经过符号链接、目录联接或大小写差异，物理工作目录编码出的项目目录会与 transcript 所在目录不同，`--resume` 将找不到会话；认领在 attach 阶段直接拒绝，需从该目录的原始物理路径重启 Claude Code。
 - 认领前的本地用量未经过网关观测，`/usage` 会把这部分标记为未知。
 - 认领话题不参与 `dms[].historyChats`，也不能被其他会话读取；同一系统账户下的目录和进程不是多租户沙箱。
@@ -728,7 +729,7 @@ JSON 结果字段：`ok`、`state`、`chat_id`、`root_message_id`、`thread_id`
 - socket 缺失、连接/打开失败等确定未开始提交时退回排队并提示；写入后超时、取消或部分写等结果不确定时标 uncertain、不自动重放并提示；已提交但未回复的消息在终端退出、`/new`、重启或转递失败时标 uncertain、不重放。
 - 原生收件箱协议是 CC 内部实现派生的实验性接口，CC 升级可能变化；Codex 会话不在本期范围。
 
-认领话题在 holder 已不存活、且超过 `adoptedArchiveMs`（默认 7 天）没有入站或出站活动时，由定期清理标记为 `archived` 并删除它的 endpoint 文件；阈值 0 关闭自动归档。归档不是删除：owner 再次在话题内发消息，或再次执行 `notify`／`attach`，记录会原地恢复为 `open`，沿用原话题、原原生会话、登记工作目录和 transcript 模型。活动时间来自话题的入站消息、`notify` 追加和 `topic reply`。
+认领话题在 holder 已不存活、且超过 `adoptedArchiveMs`（默认 7 天）没有入站或出站活动时，由定期清理标记为 `archived` 并删除它的 endpoint 文件；阈值 0 关闭自动归档。归档不是删除：owner 再次在话题内发消息，或再次执行 `notify`／`attach`，记录会原地恢复为 `open`，沿用原话题、原原生会话、登记工作目录和终端原生配置。活动时间来自话题的入站消息、`notify` 追加和 `topic reply`。
 
 ### 查看已认领话题
 

@@ -131,19 +131,23 @@ func (w *worker) exitLogArgs(code int, reason string, inTurn bool) args {
 	return detail
 }
 
-// workerConfig resolves the model profile and applies an adopted session's
-// runtime transcript model. An explicit profile selection always wins.
+// workerConfig resolves the model profile for a launch. The deployment owns the
+// model unless the launch must inherit the terminal's native configuration (see
+// nativeModelLaunch); that flag is resolved by the gateway for adopted topics.
 func workerConfig(c core.Config, project core.Project, session core.Session) (core.Config, error) {
 	selected, _, err := config.ResolveProjectModel(c, project, session.Profile)
 	if err != nil {
 		return core.Config{}, err
 	}
-	if strings.TrimSpace(session.Profile) == "" {
-		if model := strings.TrimSpace(session.ModelOverride); core.ValidModelIdentifier(model) {
-			selected.Model.Model = model
-		}
-	}
 	return selected, nil
+}
+
+// nativeModelLaunch reports whether this process must start from the Claude
+// Code configuration the user's terminal owns: its model, effort setting and
+// credential. The gateway never injects its own model environment in that case,
+// so a resumed adopted session behaves exactly like the local one.
+func nativeModelLaunch(project core.Project, session core.Session) bool {
+	return session.NativeModel && project.NativeConfig == "inherit"
 }
 
 // NewFactory creates one persistent native Claude process for each admitted
@@ -161,16 +165,21 @@ func NewFactory(c core.Config, log core.Logger) core.WorkerFactory {
 		if err != nil {
 			return nil, err
 		}
-		token := os.Getenv(c.Model.TokenEnv)
-		if token == "" {
-			return nil, fmt.Errorf("missing model credential %s", c.Model.TokenEnv)
-		}
-		if c.Model.BaseURL == "" {
-			return nil, fmt.Errorf("missing model endpoint")
-		}
-		headers, err := config.ModelHeaders(c)
-		if err != nil {
-			return nil, err
+		nativeModel := nativeModelLaunch(project, session)
+		var token string
+		var headers map[string]string
+		if !nativeModel {
+			token = os.Getenv(c.Model.TokenEnv)
+			if token == "" {
+				return nil, fmt.Errorf("missing model credential %s", c.Model.TokenEnv)
+			}
+			if c.Model.BaseURL == "" {
+				return nil, fmt.Errorf("missing model endpoint")
+			}
+			headers, err = config.ModelHeaders(c)
+			if err != nil {
+				return nil, err
+			}
 		}
 		workerCtx, cancel := context.WithCancel(ctx)
 		queueLimit := c.Limits.InboxPerRoom
@@ -191,7 +200,10 @@ func NewFactory(c core.Config, log core.Logger) core.WorkerFactory {
 			cancel()
 			return nil, err
 		}
-		modelEnv := modelEnvironment(c, token, headers, project.PermissionMode == "auto")
+		var modelEnv map[string]string
+		if !nativeModel {
+			modelEnv = modelEnvironment(c, token, headers, project.PermissionMode == "auto")
+		}
 		var projectSettings *config.ProjectSettings
 		if project.SettingsFile != "" {
 			loaded, loadErr := config.LoadProjectSettings(c, project)
@@ -201,10 +213,18 @@ func NewFactory(c core.Config, log core.Logger) core.WorkerFactory {
 			}
 			projectSettings = &loaded
 		}
-		w.settings, err = privateSettings(workspace, project, modelEnv, projectSettings)
-		if err != nil {
-			cancel()
-			return nil, err
+		settingsArg := ""
+		if nativeModel && strings.TrimSpace(session.NativeSettings) != "" {
+			// Use the terminal's own settings file directly. It stays the
+			// user's file, so the worker never treats it as a temporary one.
+			settingsArg = session.NativeSettings
+		} else {
+			w.settings, err = privateSettings(workspace, project, modelEnv, projectSettings)
+			if err != nil {
+				cancel()
+				return nil, err
+			}
+			settingsArg = w.settings
 		}
 		rollback := func() {
 			cancel()
@@ -216,10 +236,23 @@ func NewFactory(c core.Config, log core.Logger) core.WorkerFactory {
 			}
 		}
 		env := Environment(workspace, project, c.AppSecretEnv)
+		if nativeModel {
+			// The inherited user configuration owns model, effort and credential;
+			// shell variables must not override them on this launch.
+			for key := range env {
+				upper := strings.ToUpper(key)
+				if strings.HasPrefix(upper, "ANTHROPIC_") || upper == "CLAUDE_CODE_EFFORT_LEVEL" || upper == "CLAUDE_CODE_SUBAGENT_MODEL" {
+					delete(env, key)
+				}
+			}
+		}
 		for key, value := range modelEnv {
 			env[key] = value
 		}
 		delete(env, "ANTHROPIC_API_KEY")
+		if nativeModel && session.NativeEffort != "" {
+			env["CLAUDE_CODE_EFFORT_LEVEL"] = session.NativeEffort
+		}
 		// The native CLI selects its programmatic entrypoint from this marker.
 		env["CLAUDE_CODE_ENTRYPOINT"] = "sdk-go"
 		w.relay, err = startActionRelay(workerCtx, project.Actions, func(ctx context.Context, name string, input args) args { return w.ask(ctx, "action", name, input) }, w.requestContext)
@@ -240,7 +273,7 @@ func NewFactory(c core.Config, log core.Logger) core.WorkerFactory {
 		if executable == "" {
 			executable = "claude"
 		}
-		w.cmd = exec.Command(executable, launchArgs(c, project, session, workspace, w.settings)...)
+		w.cmd = exec.Command(executable, launchArgs(c, project, session, workspace, settingsArg)...)
 		w.cmd.Dir = workspace.Work
 		w.cmd.Env = environmentList(env)
 		prepareProcess(w.cmd)
