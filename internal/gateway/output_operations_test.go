@@ -66,7 +66,7 @@ func TestDiscardOutputGroupsRequiredFilesAndPreservesOtherTurns(t *testing.T) {
 		t.Fatal(f.tr.updates)
 	}
 	status, color := replyCardStatus(t, f.tr.updates[0].card)
-	if status != "● 已放弃交付 · 未确认完成" || color != "grey" || strings.Contains(jsonText(f.tr.updates[0].card), "quick_control") {
+	if status != "已放弃交付 · 未确认完成" || color != "grey" || strings.Contains(jsonText(f.tr.updates[0].card), "quick_control") {
 		t.Fatal("discard closure has misleading state or active controls", status, color)
 	}
 }
