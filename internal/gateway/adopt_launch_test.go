@@ -49,7 +49,13 @@ func TestAdoptLaunchReadsTerminalSettingsEffortAndModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = adoptLaunchFor(configDir, home, "native")
-	if got.SettingsPath != settings || got.Effort != "max" || got.Model != "terminal-model" {
+	// The stored path is the physical one; on Windows a temporary directory
+	// may be reported as an 8.3 short name that EvalSymlinks expands.
+	want, err := filepath.EvalSymlinks(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SettingsPath != want || got.Effort != "max" || got.Model != "terminal-model" {
 		t.Fatalf("settings-based launch = %+v", got)
 	}
 
