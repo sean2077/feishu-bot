@@ -226,3 +226,217 @@ func TestLocateAgyTranscript(t *testing.T) {
 		t.Fatal("missing agy transcript accepted")
 	}
 }
+
+func buildPaddingLines(totalBytes int, template string) string {
+	var b strings.Builder
+	b.Grow(totalBytes + len(template) + 1)
+	for b.Len() < totalBytes {
+		b.WriteString(template)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func TestScanTranscriptTailProgressiveCases(t *testing.T) {
+	dir := t.TempDir()
+	padLine := `{"type":"user","message":{"role":"user","content":"` + strings.Repeat("p", 900) + `"}}`
+
+	t.Run("match_within_64k_window", func(t *testing.T) {
+		path := filepath.Join(dir, "small_window.jsonl")
+		var b strings.Builder
+		b.WriteString(buildPaddingLines(300<<10, padLine))
+		b.WriteString(`{"type":"assistant","message":{"role":"assistant","model":"claude-old","content":[{"type":"text","text":"earlier"}]}}` + "\n")
+		b.WriteString(buildPaddingLines(128<<10, padLine))
+		b.WriteString(`{"type":"assistant","message":{"role":"assistant","model":"claude-new","content":[{"type":"text","text":"recent tail answer"}]}}` + "\n")
+		b.WriteString(buildPaddingLines(2<<10, padLine))
+		if err := os.WriteFile(path, []byte(b.String()), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := LastAssistantText(path)
+		if err != nil || got != "recent tail answer" {
+			t.Fatalf("LastAssistantText = %q, %v", got, err)
+		}
+		if model := lastModel(path); model != "claude-new" {
+			t.Fatalf("lastModel = %q, want claude-new", model)
+		}
+	})
+
+	t.Run("match_buried_over_256k_expands", func(t *testing.T) {
+		path := filepath.Join(dir, "buried.jsonl")
+		var b strings.Builder
+		b.WriteString(buildPaddingLines(128<<10, padLine))
+		b.WriteString(`{"type":"assistant","message":{"role":"assistant","model":"claude-buried","content":[{"type":"text","text":"deep buried answer"}]}}` + "\n")
+		b.WriteString(buildPaddingLines(360<<10, padLine))
+		if err := os.WriteFile(path, []byte(b.String()), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := LastAssistantText(path)
+		if err != nil || got != "deep buried answer" {
+			t.Fatalf("LastAssistantText = %q, %v", got, err)
+		}
+		if model := lastModel(path); model != "claude-buried" {
+			t.Fatalf("lastModel = %q, want claude-buried", model)
+		}
+	})
+
+	t.Run("large_line_spanning_64k_boundary", func(t *testing.T) {
+		largeText := "HEAD-" + strings.Repeat("Z", 96<<10) + "-TAIL"
+		assistantLine := `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"` + largeText + `"}]}}`
+
+		// Subcase A: large assistant line sits near EOF with trailing non-matching lines.
+		pathWithTail := filepath.Join(dir, "spanning_with_tail.jsonl")
+		var b strings.Builder
+		b.WriteString(buildPaddingLines(128<<10, padLine))
+		b.WriteString(assistantLine + "\n")
+		b.WriteString(buildPaddingLines(12<<10, padLine))
+		if err := os.WriteFile(pathWithTail, []byte(b.String()), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := LastAssistantText(pathWithTail)
+		if err != nil || got != largeText {
+			t.Fatalf("spanning with tail: err=%v len=%d want=%d", err, len(got), len(largeText))
+		}
+
+		// Subcase B: large assistant line is the final line (no trailing newline).
+		pathAtEOF := filepath.Join(dir, "spanning_eof.jsonl")
+		b.Reset()
+		b.WriteString(buildPaddingLines(128<<10, padLine))
+		b.WriteString(assistantLine)
+		if err := os.WriteFile(pathAtEOF, []byte(b.String()), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err = LastAssistantText(pathAtEOF)
+		if err != nil || got != largeText {
+			t.Fatalf("spanning at EOF: err=%v len=%d want=%d", err, len(got), len(largeText))
+		}
+	})
+
+	t.Run("agy_progressive_and_full_sibling", func(t *testing.T) {
+		agyDir := filepath.Join(dir, "agy")
+		if err := os.MkdirAll(agyDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		compact := filepath.Join(agyDir, "transcript.jsonl")
+		full := filepath.Join(agyDir, "transcript_full.jsonl")
+		agyPad := `{"source":"USER","type":"USER_INPUT","content":"` + strings.Repeat("u", 900) + `"}`
+		largeAgy := "AGY-" + strings.Repeat("A", 80<<10) + "-END"
+
+		var b strings.Builder
+		b.WriteString(buildPaddingLines(100<<10, agyPad))
+		b.WriteString(`{"source":"MODEL","type":"PLANNER_RESPONSE","content":"` + largeAgy + `"}` + "\n")
+		b.WriteString(buildPaddingLines(300<<10, agyPad))
+		if err := os.WriteFile(compact, []byte(`{"source":"MODEL","type":"PLANNER_RESPONSE","content":"truncated..."}`+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(b.String()), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := LastAgyAssistantText(compact)
+		if err != nil || got != largeAgy {
+			t.Fatalf("LastAgyAssistantText buried large line: err=%v len=%d want=%d", err, len(got), len(largeAgy))
+		}
+	})
+
+	t.Run("respects_maxTail_cap", func(t *testing.T) {
+		path := filepath.Join(dir, "capped.jsonl")
+		var b strings.Builder
+		b.WriteString(`{"type":"assistant","message":{"role":"assistant","content":"too-old"}}` + "\n")
+		b.WriteString(buildPaddingLines(300<<10, padLine))
+		if err := os.WriteFile(path, []byte(b.String()), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, found, err := scanTranscriptTail(path, 128<<10, func(line []byte) (string, bool) {
+			if strings.Contains(string(line), "too-old") {
+				return "too-old", true
+			}
+			return "", false
+		})
+		if err != nil || found {
+			t.Fatalf("expected cap miss, got found=%v err=%v", found, err)
+		}
+	})
+}
+
+func BenchmarkLastAssistantTextProgressive(b *testing.B) {
+	dir := b.TempDir()
+	padLine := `{"type":"user","message":{"role":"user","content":"` + strings.Repeat("tool-output-chunk-", 60) + `"}}`
+	prefix := buildPaddingLines(6<<20, padLine)
+
+	nearPath := filepath.Join(dir, "near_6m.jsonl")
+	{
+		var sb strings.Builder
+		sb.Grow(len(prefix) + 8192)
+		sb.WriteString(prefix)
+		sb.WriteString(`{"type":"assistant","message":{"role":"assistant","model":"claude-bench","content":[{"type":"text","text":"final concise answer"}]}}` + "\n")
+		sb.WriteString(buildPaddingLines(4<<10, padLine))
+		if err := os.WriteFile(nearPath, []byte(sb.String()), 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	buriedPath := filepath.Join(dir, "buried_6m.jsonl")
+	{
+		var sb strings.Builder
+		sb.Grow(len(prefix) + (320 << 10))
+		sb.WriteString(prefix)
+		sb.WriteString(`{"type":"assistant","message":{"role":"assistant","model":"claude-bench","content":[{"type":"text","text":"buried answer"}]}}` + "\n")
+		sb.WriteString(buildPaddingLines(300<<10, padLine))
+		if err := os.WriteFile(buriedPath, []byte(sb.String()), 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	agyDir := filepath.Join(dir, "agy")
+	if err := os.MkdirAll(agyDir, 0700); err != nil {
+		b.Fatal(err)
+	}
+	agyCompact := filepath.Join(agyDir, "transcript.jsonl")
+	agyFull := filepath.Join(agyDir, "transcript_full.jsonl")
+	{
+		agyPad := `{"source":"USER","type":"USER_INPUT","content":"` + strings.Repeat("agy-tool-output-", 60) + `"}`
+		var sb strings.Builder
+		sb.Grow(6<<20 + 8192)
+		sb.WriteString(buildPaddingLines(6<<20, agyPad))
+		sb.WriteString(`{"source":"MODEL","type":"PLANNER_RESPONSE","content":"agy final answer"}` + "\n")
+		sb.WriteString(buildPaddingLines(4<<10, agyPad))
+		if err := os.WriteFile(agyCompact, []byte("{}\n"), 0600); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(agyFull, []byte(sb.String()), 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.Run("claude_tail_within_64k_on_6mb", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			got, err := LastAssistantText(nearPath)
+			if err != nil || got != "final concise answer" {
+				b.Fatalf("got=%q err=%v", got, err)
+			}
+		}
+	})
+
+	b.Run("claude_buried_300k_on_6mb", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			got, err := LastAssistantText(buriedPath)
+			if err != nil || got != "buried answer" {
+				b.Fatalf("got=%q err=%v", got, err)
+			}
+		}
+	})
+
+	b.Run("agy_tail_within_64k_on_6mb", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			got, err := LastAgyAssistantText(agyCompact)
+			if err != nil || got != "agy final answer" {
+				b.Fatalf("got=%q err=%v", got, err)
+			}
+		}
+	})
+}

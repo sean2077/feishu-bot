@@ -71,6 +71,10 @@ func waitControlResult(ctx context.Context, dataDir, id string, target any) (boo
 	resultPath := filepath.Join(dir, id+".result.json")
 	requestPath := filepath.Join(dir, id+".json")
 	deadline := time.Now().Add(attachWait)
+	poll := 15 * time.Millisecond
+	if poll > attachResultPollTime {
+		poll = attachResultPollTime
+	}
 	for {
 		if info, err := os.Lstat(resultPath); err == nil && info.Mode().IsRegular() {
 			file, err := os.Open(resultPath)
@@ -101,7 +105,13 @@ func waitControlResult(ctx context.Context, dataDir, id string, target any) (boo
 		select {
 		case <-ctx.Done():
 			return false, ctx.Err()
-		case <-time.After(attachResultPollTime):
+		case <-time.After(poll):
+		}
+		if poll < attachResultPollTime {
+			poll *= 2
+			if poll > attachResultPollTime {
+				poll = attachResultPollTime
+			}
 		}
 	}
 }

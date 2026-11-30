@@ -21,8 +21,9 @@ type Transcript struct {
 }
 
 const (
-	transcriptScanLimit = 16 << 20
-	transcriptTailLimit = 4 << 20
+	transcriptScanLimit        = 16 << 20
+	transcriptTailInitialLimit = 64 << 10
+	transcriptTailLimit        = 4 << 20
 )
 
 func validSessionID(id string) bool {
@@ -128,61 +129,117 @@ func firstCWD(path string) (string, error) {
 	return "", errors.New("local Claude Code transcript has no working directory")
 }
 
-func readTailLines(path string, maxBytes int64) ([][]byte, error) {
+// scanTranscriptTail progressively reads the tail of path from EOF backwards
+// starting at 64 KiB and expanding 4x (256 KiB -> 1 MiB -> 4 MiB, capped at
+// maxTail). Each iteration scans only newly uncovered complete lines without
+// re-reading previously checked tail lines, and drops the potentially partial
+// first line whenever offset > 0.
+func scanTranscriptTail(path string, maxTail int64, match func(line []byte) (string, bool)) (string, bool, error) {
 	if strings.TrimSpace(path) == "" {
-		return nil, errors.New("transcript path is empty")
+		return "", false, errors.New("transcript path is empty")
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return "", false, err
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return nil, err
+		return "", false, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, errors.New("transcript path is not a regular file")
+		return "", false, errors.New("transcript path is not a regular file")
 	}
-	if info.Size() <= 0 {
-		return nil, nil
+	size := info.Size()
+	if size <= 0 {
+		return "", false, nil
 	}
-	offset := int64(0)
-	partial := false
-	if info.Size() > maxBytes {
-		offset = info.Size() - maxBytes
-		partial = true
+	limit := maxTail
+	if limit <= 0 {
+		limit = transcriptTailLimit
 	}
-	if _, err = file.Seek(offset, io.SeekStart); err != nil {
-		return nil, err
+	if limit > size {
+		limit = size
 	}
-	data, err := io.ReadAll(io.LimitReader(file, maxBytes))
-	if err != nil {
-		return nil, err
+	window := int64(transcriptTailInitialLimit)
+	if window > limit {
+		window = limit
 	}
-	lines := bytes.Split(data, []byte{'\n'})
-	if partial && len(lines) > 0 {
-		lines = lines[1:]
+	end := size
+	for {
+		offset := size - window
+		if end <= offset {
+			break
+		}
+		buf := make([]byte, end-offset)
+		n, readErr := file.ReadAt(buf, offset)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return "", false, readErr
+		}
+		buf = buf[:n]
+		scanBuf := buf
+		nextEnd := end
+		if offset > 0 {
+			firstNL := bytes.IndexByte(buf, '\n')
+			if firstNL < 0 {
+				// Entire window lies inside a single line wider than end-offset;
+				// keep end unchanged and expand to include its start.
+				scanBuf = nil
+			} else {
+				scanBuf = buf[firstNL+1:]
+				nextEnd = offset + int64(firstNL)
+			}
+		} else {
+			nextEnd = 0
+		}
+		for len(scanBuf) > 0 {
+			idx := bytes.LastIndexByte(scanBuf, '\n')
+			var line []byte
+			if idx < 0 {
+				line = scanBuf
+				scanBuf = nil
+			} else {
+				line = scanBuf[idx+1:]
+				scanBuf = scanBuf[:idx]
+			}
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 {
+				continue
+			}
+			if val, ok := match(line); ok {
+				return val, true, nil
+			}
+		}
+		end = nextEnd
+		if offset == 0 || window >= limit {
+			break
+		}
+		if window > limit/4 {
+			window = limit
+		} else {
+			window *= 4
+		}
 	}
-	return lines, nil
+	return "", false, nil
 }
 
 func lastModel(path string) string {
-	lines, err := readTailLines(path, transcriptTailLimit)
-	if err != nil {
-		return ""
-	}
-	model := ""
-	for i := len(lines) - 1; i >= 0; i-- {
+	model, _, err := scanTranscriptTail(path, transcriptTailLimit, func(line []byte) (string, bool) {
+		if !bytes.Contains(line, []byte(`"model"`)) {
+			return "", false
+		}
 		var record struct {
 			Message struct {
 				Model string `json:"model"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(lines[i], &record) == nil && record.Message.Model != "" {
-			model = record.Message.Model
-			break
+		if json.Unmarshal(line, &record) == nil && record.Message.Model != "" {
+			return record.Message.Model, true
 		}
+		return "", false
+	})
+	if err != nil {
+		return ""
 	}
 	return model
 }
@@ -191,14 +248,9 @@ func lastModel(path string) string {
 // and returns the latest assistant message's public text content. Thinking,
 // redacted_thinking, tool_use, tool_result, and sidechain entries are skipped.
 func LastAssistantText(path string) (string, error) {
-	lines, err := readTailLines(path, transcriptTailLimit)
-	if err != nil {
-		return "", errors.New("cannot read local Claude Code transcript")
-	}
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := bytes.TrimSpace(lines[i])
-		if len(line) == 0 {
-			continue
+	text, found, err := scanTranscriptTail(path, transcriptTailLimit, func(line []byte) (string, bool) {
+		if !bytes.Contains(line, []byte(`"assistant"`)) {
+			return "", false
 		}
 		var record struct {
 			Type            string `json:"type"`
@@ -210,19 +262,26 @@ func LastAssistantText(path string) (string, error) {
 			} `json:"message"`
 		}
 		if json.Unmarshal(line, &record) != nil {
-			continue
+			return "", false
 		}
 		if record.IsSidechain || record.ParentToolUseID != "" {
-			continue
+			return "", false
 		}
 		if record.Type != "assistant" && !(record.Type == "" && record.Message.Role == "assistant") {
-			continue
+			return "", false
 		}
-		if text := extractClaudeAssistantContent(record.Message.Content); text != "" {
-			return text, nil
+		if extracted := extractClaudeAssistantContent(record.Message.Content); extracted != "" {
+			return extracted, true
 		}
+		return "", false
+	})
+	if err != nil {
+		return "", errors.New("cannot read local Claude Code transcript")
 	}
-	return "", errors.New("no assistant text found in Claude Code transcript")
+	if !found {
+		return "", errors.New("no assistant text found in Claude Code transcript")
+	}
+	return text, nil
 }
 
 func extractClaudeAssistantContent(raw json.RawMessage) string {
@@ -270,14 +329,9 @@ func LastAgyAssistantText(path string) (string, error) {
 			target = sibling
 		}
 	}
-	lines, err := readTailLines(target, transcriptTailLimit)
-	if err != nil {
-		return "", errors.New("cannot read local agy transcript")
-	}
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := bytes.TrimSpace(lines[i])
-		if len(line) == 0 {
-			continue
+	text, found, err := scanTranscriptTail(target, transcriptTailLimit, func(line []byte) (string, bool) {
+		if !bytes.Contains(line, []byte(`"MODEL"`)) || !bytes.Contains(line, []byte(`_RESPONSE"`)) {
+			return "", false
 		}
 		var record struct {
 			Source  string          `json:"source"`
@@ -285,20 +339,27 @@ func LastAgyAssistantText(path string) (string, error) {
 			Content json.RawMessage `json:"content"`
 		}
 		if json.Unmarshal(line, &record) != nil {
-			continue
+			return "", false
 		}
 		if record.Source != "MODEL" || !strings.HasSuffix(record.Type, "_RESPONSE") {
-			continue
+			return "", false
 		}
 		var content string
 		if json.Unmarshal(record.Content, &content) != nil {
-			continue
+			return "", false
 		}
 		if trimmed := strings.TrimSpace(content); trimmed != "" {
-			return trimmed, nil
+			return trimmed, true
 		}
+		return "", false
+	})
+	if err != nil {
+		return "", errors.New("cannot read local agy transcript")
 	}
-	return "", errors.New("no assistant response found in agy transcript")
+	if !found {
+		return "", errors.New("no assistant response found in agy transcript")
+	}
+	return text, nil
 }
 
 // LocateAgyTranscript locates the local Antigravity (agy) transcript for

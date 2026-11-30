@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sean2077/feishu-bot/internal/config"
 	"github.com/sean2077/feishu-bot/internal/core"
 	"github.com/sean2077/feishu-bot/internal/native"
 	"github.com/sean2077/feishu-bot/internal/workspace"
@@ -34,6 +34,7 @@ stdout before any work.
 	relayPendingDirName   = "relay-pending"
 	relayPendingTTL       = 2 * time.Hour
 	hookStdinLimit        = 4 << 20
+	hookConfigLimit       = 256 << 10
 	pendingStateFileLimit = 64 << 10
 	relayWrapperHeader    = "[来自飞书私聊话题，网关已校验为 owner 本人]"
 )
@@ -283,18 +284,78 @@ func parseRelayForwardPrompt(prompt string) (string, bool) {
 	if !strings.HasPrefix(trimmed, relayWrapperHeader) {
 		return "", false
 	}
-	for _, rawLine := range strings.Split(trimmed, "\n") {
-		line := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
-		if !strings.HasPrefix(line, "消息ID:") {
-			continue
+	rest := trimmed[len(relayWrapperHeader):]
+	for len(rest) > 0 {
+		line, after, found := strings.Cut(rest, "\n")
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if strings.HasPrefix(line, "消息ID:") {
+			id := strings.TrimSpace(strings.TrimPrefix(line, "消息ID:"))
+			if id == "" || len(id) > 128 || strings.ContainsAny(id, " \t\r\n\x00") {
+				return "", false
+			}
+			return id, true
 		}
-		id := strings.TrimSpace(strings.TrimPrefix(line, "消息ID:"))
-		if id == "" || len(id) > 128 || strings.ContainsAny(id, " \t\r\n\x00") {
-			return "", false
+		if !found {
+			break
 		}
-		return id, true
+		rest = after
 	}
 	return "", false
+}
+
+// resolveHookDataDir extracts and resolves only dataDir from configPath using
+// the same path rules as config.Load, avoiding full schema validation on the
+// hook hot path.
+func resolveHookDataDir(configPath string) (string, bool) {
+	if strings.TrimSpace(configPath) == "" {
+		return "", false
+	}
+	file, err := os.Open(configPath)
+	if err != nil {
+		return "", false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > hookConfigLimit {
+		return "", false
+	}
+	var buf bytes.Buffer
+	capHint := int(info.Size()) + bytes.MinRead
+	if capHint > hookConfigLimit+bytes.MinRead {
+		capHint = hookConfigLimit + bytes.MinRead
+	}
+	buf.Grow(capHint)
+	if _, err := buf.ReadFrom(io.LimitReader(file, hookConfigLimit+1)); err != nil {
+		return "", false
+	}
+	if buf.Len() == 0 || buf.Len() > hookConfigLimit {
+		return "", false
+	}
+	data := bytes.TrimSpace(buf.Bytes())
+	if len(data) == 0 || data[0] != '{' {
+		return "", false
+	}
+	cfg := struct {
+		DataDir string `json:"dataDir"`
+	}{DataDir: "state"}
+	if json.Unmarshal(data, &cfg) != nil {
+		return "", false
+	}
+	if strings.TrimSpace(cfg.DataDir) == "" || strings.ContainsRune(cfg.DataDir, 0) {
+		return "", false
+	}
+	if filepath.IsAbs(cfg.DataDir) {
+		return filepath.Clean(cfg.DataDir), true
+	}
+	absCfg, err := filepath.Abs(configPath)
+	if err != nil {
+		return "", false
+	}
+	absData, err := filepath.Abs(filepath.Join(filepath.Dir(absCfg), cfg.DataDir))
+	if err != nil {
+		return "", false
+	}
+	return absData, true
 }
 
 func hasAgyStopError(v any) bool {
@@ -330,29 +391,32 @@ func runHook(_ context.Context, o Options, stdin io.Reader, stdout io.Writer) er
 	if o.HookHarness == "agy" {
 		_, _ = io.WriteString(stdout, "{}\n")
 	}
+	dataDir, ok := resolveHookDataDir(o.ConfigPath)
+	if !ok {
+		return nil
+	}
 	raw, err := io.ReadAll(io.LimitReader(stdin, hookStdinLimit+1))
 	if err != nil || len(raw) == 0 || len(raw) > hookStdinLimit {
 		return nil
 	}
-	c, err := config.Load(o.ConfigPath)
-	if err != nil || strings.TrimSpace(c.DataDir) == "" {
-		return nil
-	}
 	switch o.HookHarness + ":" + o.HookEvent {
 	case "claude:prompt":
-		handleClaudePromptHook(c.DataDir, o.ConfigPath, raw)
+		handleClaudePromptHook(dataDir, o.ConfigPath, raw)
 	case "agy:pre-invocation":
-		handleAgyPreInvocationHook(c.DataDir, o.ConfigPath, raw)
+		handleAgyPreInvocationHook(dataDir, o.ConfigPath, raw)
 	case "claude:stop":
-		handleClaudeStopHook(c.DataDir, o.ConfigPath, raw)
+		handleClaudeStopHook(dataDir, o.ConfigPath, raw)
 	case "agy:stop":
-		handleAgyStopHook(c.DataDir, o.ConfigPath, raw)
+		handleAgyStopHook(dataDir, o.ConfigPath, raw)
 	}
 	return nil
 }
 
 func handleClaudePromptHook(dataDir, configPath string, raw []byte) {
-	var in claudePromptInput
+	var in struct {
+		SessionID string `json:"session_id"`
+		Prompt    string `json:"prompt"`
+	}
 	if json.Unmarshal(raw, &in) != nil {
 		return
 	}
@@ -367,7 +431,10 @@ func handleClaudePromptHook(dataDir, configPath string, raw []byte) {
 }
 
 func handleAgyPreInvocationHook(dataDir, configPath string, raw []byte) {
-	var in agyPreInvocationInput
+	var in struct {
+		ConversationID string `json:"conversationId"`
+		LastUserInput  string `json:"lastUserInput"`
+	}
 	if json.Unmarshal(raw, &in) != nil {
 		return
 	}
@@ -382,9 +449,12 @@ func handleAgyPreInvocationHook(dataDir, configPath string, raw []byte) {
 }
 
 func handlePromptPending(dataDir, configPath, harness, nativeID, prompt string) {
-	replyPath := pendingReplyPath(dataDir, nativeID)
 	msgID, ok := parseRelayForwardPrompt(prompt)
+	replyPath := pendingReplyPath(dataDir, nativeID)
 	if !ok {
+		if !pendingExists(replyPath) {
+			return
+		}
 		// Normal local terminal prompt: remove any stale pending auto-reply so
 		// local messages never accidentally reply to Feishu.
 		_ = os.Remove(replyPath)
@@ -400,11 +470,14 @@ func handlePromptPending(dataDir, configPath, harness, nativeID, prompt string) 
 }
 
 func handleClaudeStopHook(dataDir, configPath string, raw []byte) {
-	var in claudeStopInput
-	if json.Unmarshal(raw, &in) != nil || in.StopHookActive {
+	var head struct {
+		SessionID      string `json:"session_id"`
+		StopHookActive bool   `json:"stop_hook_active"`
+	}
+	if json.Unmarshal(raw, &head) != nil || head.StopHookActive {
 		return
 	}
-	nativeID := strings.TrimSpace(in.SessionID)
+	nativeID := strings.TrimSpace(head.SessionID)
 	if nativeID == "" {
 		nativeID = strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
 	}
@@ -414,6 +487,10 @@ func handleClaudeStopHook(dataDir, configPath string, raw []byte) {
 	replyPath := pendingReplyPath(dataDir, nativeID)
 	notifyPath := pendingNotifyPath(dataDir, nativeID)
 	if !pendingExists(replyPath) && !pendingExists(notifyPath) {
+		return
+	}
+	var in claudeStopInput
+	if json.Unmarshal(raw, &in) != nil {
 		return
 	}
 	text := strings.TrimSpace(in.LastAssistantMessage)

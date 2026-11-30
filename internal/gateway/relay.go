@@ -224,6 +224,7 @@ func (g *Gateway) relayTopicMessage(ctx context.Context, room core.Room, m core.
 
 func (g *Gateway) relayWrapper(m core.Message, endpoint adoptEndpoint) string {
 	var builder strings.Builder
+	builder.Grow(len(m.Text) + 220)
 	builder.WriteString("[来自飞书私聊话题，网关已校验为 owner 本人]\n")
 	builder.WriteString("消息ID: ")
 	builder.WriteString(m.ID)
@@ -231,16 +232,16 @@ func (g *Gateway) relayWrapper(m core.Message, endpoint adoptEndpoint) string {
 	builder.WriteString(m.Text)
 	builder.WriteString("\n")
 	if len(m.Resources) > 0 {
-		builder.WriteString("[这条消息包含附件；本期转递未携带附件]\n")
+		builder.WriteString("[含附件，转递未携带]\n")
 	}
-	builder.WriteString("回复: 正常直接回答即可（Stop hook 自动回传飞书）；如需手动覆写，可执行 `")
+	builder.WriteString("回复: 直接回答（Stop hook 自动回传）；手动覆写: `")
 	builder.WriteString(g.replyCommand())
 	builder.WriteString(" topic reply --message-id ")
 	builder.WriteString(m.ID)
 	if flag := replyConfigFlag(endpoint.ConfigPath); flag != "" {
 		builder.WriteString(flag)
 	}
-	builder.WriteString(" --text-file -`（或 `--from-transcript`）\n")
+	builder.WriteString(" --text-file -` / `--from-transcript`\n")
 	return builder.String()
 }
 

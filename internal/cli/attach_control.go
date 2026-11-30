@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	attachControlPoll   = 250 * time.Millisecond
+	attachControlPoll   = 80 * time.Millisecond
 	attachRequestTTL    = 5 * time.Minute
 	controlRequestLimit = 4 << 20
 )
@@ -97,6 +97,7 @@ func processAttachFile(ctx context.Context, gateway attachGateway, dir, path str
 	}
 	var envelope struct {
 		Kind string `json:"kind"`
+		At   int64  `json:"at"`
 	}
 	if json.Unmarshal(data, &envelope) != nil {
 		writeControlError(dir, id, core.ControlKindAttach, "控制请求格式无效", log)
@@ -106,13 +107,7 @@ func processAttachFile(ctx context.Context, gateway attachGateway, dir, path str
 	if kind == "" {
 		kind = core.ControlKindAttach
 	}
-	var age int64
-	var at struct {
-		At int64 `json:"at"`
-	}
-	_ = json.Unmarshal(data, &at)
-	age = at.At
-	if age > 0 && time.Since(time.UnixMilli(age)) > attachRequestTTL {
+	if envelope.At > 0 && time.Since(time.UnixMilli(envelope.At)) > attachRequestTTL {
 		writeControlError(dir, id, kind, "控制请求已过期，请重新发起", log)
 		return
 	}
