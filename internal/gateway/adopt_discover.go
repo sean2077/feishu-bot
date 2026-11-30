@@ -227,10 +227,33 @@ func relayEnvironment(pid int) map[string]string {
 	return values
 }
 
-// childProcesses lists direct children of pid from /proc. The parent PID is
-// the field after the parenthesised command name, which may itself contain
-// spaces or parentheses.
+// childProcesses lists direct children of pid from /proc. On Linux kernels with
+// /proc/<pid>/task/*/children, it reads direct child PIDs without scanning all
+// processes; otherwise it falls back to /proc/[0-9]*/stat.
 func childProcesses(pid int) []int {
+	if taskEntries, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid)); err == nil && len(taskEntries) > 0 {
+		seen := map[int]struct{}{}
+		children := []int{}
+		readable := false
+		for _, task := range taskEntries {
+			data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "task", task.Name(), "children"))
+			if err != nil {
+				continue
+			}
+			readable = true
+			for _, field := range strings.Fields(string(data)) {
+				if child, err := strconv.Atoi(field); err == nil && child > 0 && child != pid {
+					if _, dup := seen[child]; !dup {
+						seen[child] = struct{}{}
+						children = append(children, child)
+					}
+				}
+			}
+		}
+		if readable {
+			return children
+		}
+	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil

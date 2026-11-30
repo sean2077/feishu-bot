@@ -475,3 +475,282 @@ func TestRunHookAgyMissingConfigExitZeroNoStderr(t *testing.T) {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
 }
+
+func TestResolveHookDataDirMatchesConfigLoad(t *testing.T) {
+	baseCfg := func(dataDir any) []byte {
+		cfg := map[string]any{
+			"tenantId":     "tenant_example",
+			"appId":        "cli_example",
+			"appSecretEnv": "FEISHU_APP_SECRET",
+			"model": map[string]any{
+				"baseUrl":    "https://model.example/anthropic",
+				"tokenEnv":   "MODEL_AUTH_TOKEN",
+				"model":      "test-model",
+				"smallModel": "test-model",
+			},
+			"projects": []map[string]any{{
+				"id":           "proj",
+				"nativeConfig": "inherit",
+				"maintainers":  []string{"ou_dm"},
+			}},
+		}
+		if dataDir != nil {
+			cfg["dataDir"] = dataDir
+		}
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+
+	absTarget := filepath.Join(t.TempDir(), "abs-state")
+	cases := []struct {
+		name    string
+		dataDir any
+	}{
+		{name: "default_omitted", dataDir: nil},
+		{name: "relative_child", dataDir: "custom/state"},
+		{name: "relative_parent", dataDir: filepath.Join("..", "sibling-state")},
+		{name: "absolute", dataDir: absTarget},
+		{name: "absolute_unclean", dataDir: filepath.Join(absTarget, "sub", "..")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "nested")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			cfgPath := filepath.Join(dir, "config.json")
+			if err := os.WriteFile(cfgPath, baseCfg(tc.dataDir), 0600); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := config.Load(cfgPath)
+			if err != nil {
+				t.Fatalf("config.Load failed: %v", err)
+			}
+			got, ok := resolveHookDataDir(cfgPath)
+			if !ok || got != loaded.DataDir {
+				t.Fatalf("resolveHookDataDir(%q) = (%q, %v), want (%q, true)", cfgPath, got, ok, loaded.DataDir)
+			}
+		})
+	}
+
+	// Fail-open rejections: missing, directory, invalid JSON, non-object, empty/NUL/wrong-type dataDir, >256 KiB.
+	dir := t.TempDir()
+	badFiles := map[string][]byte{
+		"invalid.json":   []byte(`{not json`),
+		"null.json":      []byte(`null`),
+		"array.json":     []byte(`[]`),
+		"empty_dir.json": []byte(`{"dataDir":""}`),
+		"space_dir.json": []byte(`{"dataDir":"   "}`),
+		"nul_dir.json":   []byte("{\"dataDir\":\"bad\\u0000dir\"}"),
+		"num_dir.json":   []byte(`{"dataDir":123}`),
+		"oversized.json": []byte(`{"dataDir":"state","pad":"` + strings.Repeat("x", hookConfigLimit+64) + `"}`),
+	}
+	for name, content := range badFiles {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, content, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := resolveHookDataDir(p); ok {
+			t.Fatalf("resolveHookDataDir(%s) unexpectedly succeeded with %q", name, got)
+		}
+	}
+	if _, ok := resolveHookDataDir(filepath.Join(dir, "missing.json")); ok {
+		t.Fatal("resolveHookDataDir accepted missing file")
+	}
+	if _, ok := resolveHookDataDir(dir); ok {
+		t.Fatal("resolveHookDataDir accepted directory")
+	}
+	if _, ok := resolveHookDataDir(""); ok {
+		t.Fatal("resolveHookDataDir accepted empty path")
+	}
+}
+
+func TestHookNoopFastPathDoesNotWriteOrSpawn(t *testing.T) {
+	work := t.TempDir()
+	cfgPath, dataDir := writeHookTestConfig(t, work)
+	origSpawn := spawnDetachedHook
+	t.Cleanup(func() { spawnDetachedHook = origSpawn })
+	spawnDetachedHook = func(args []string) error {
+		t.Fatalf("unexpected detached spawn on no-op hook: %v", args)
+		return nil
+	}
+
+	// Normal prompt without existing relay-pending dir writes nothing.
+	promptIn, _ := json.Marshal(claudePromptInput{SessionID: "sess-noop-1", Prompt: "hello world"})
+	var out bytes.Buffer
+	if err := runHook(context.Background(), Options{Command: "hook", HookHarness: "claude", HookEvent: "prompt", ConfigPath: cfgPath}, bytes.NewReader(promptIn), &out); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(relayPendingDir(dataDir)); !os.IsNotExist(err) {
+		t.Fatalf("no-op claude prompt created relay-pending dir: %v", err)
+	}
+
+	agyPromptIn, _ := json.Marshal(agyPreInvocationInput{ConversationID: "conv-noop-1", LastUserInput: "hello agy"})
+	out.Reset()
+	if err := runHook(context.Background(), Options{Command: "hook", HookHarness: "agy", HookEvent: "pre-invocation", ConfigPath: cfgPath}, bytes.NewReader(agyPromptIn), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "{}\n" {
+		t.Fatalf("agy pre-invocation stdout = %q", out.String())
+	}
+
+	// No-op stops return cleanly without reading transcript or spawning.
+	claudeStop, _ := json.Marshal(claudeStopInput{
+		SessionID:            "sess-noop-1",
+		LastAssistantMessage: strings.Repeat("answer ", 2048),
+		TranscriptPath:       filepath.Join(t.TempDir(), "missing.jsonl"),
+	})
+	out.Reset()
+	if err := runHook(context.Background(), Options{Command: "hook", HookHarness: "claude", HookEvent: "stop", ConfigPath: cfgPath}, bytes.NewReader(claudeStop), &out); err != nil {
+		t.Fatal(err)
+	}
+
+	agyStop, _ := json.Marshal(agyStopInput{
+		ConversationID:    "conv-noop-1",
+		TranscriptPath:    filepath.Join(t.TempDir(), "missing.jsonl"),
+		TerminationReason: "NO_TOOL_CALL",
+	})
+	out.Reset()
+	if err := runHook(context.Background(), Options{Command: "hook", HookHarness: "agy", HookEvent: "stop", ConfigPath: cfgPath}, bytes.NewReader(agyStop), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "{}\n" {
+		t.Fatalf("agy stop stdout = %q", out.String())
+	}
+}
+
+func writeBenchmarkHookConfig(b *testing.B) string {
+	b.Helper()
+	work, err := filepath.EvalSymlinks(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	dataDir := b.TempDir()
+	projects := make([]map[string]any, 0, 5)
+	groups := make([]map[string]any, 0, 5)
+	for i := 0; i < 5; i++ {
+		pid := "proj-" + string(rune('a'+i))
+		projects = append(projects, map[string]any{
+			"id":           pid,
+			"nativeConfig": "inherit",
+			"maintainers":  []string{"ou_owner", "ou_maint_" + pid},
+			"allowedTools": []string{"Read", "Grep", "Glob"},
+		})
+		groups = append(groups, map[string]any{
+			"chatId":    "oc_group_" + pid,
+			"projectId": pid,
+			"members":   []string{"ou_member_1", "ou_member_2"},
+		})
+	}
+	cfg := map[string]any{
+		"tenantId":     "tenant_example",
+		"appId":        "cli_example",
+		"appSecretEnv": "FEISHU_APP_SECRET",
+		"dataDir":      dataDir,
+		"model": map[string]any{
+			"baseUrl":    "https://model.example/anthropic",
+			"tokenEnv":   "MODEL_AUTH_TOKEN",
+			"model":      "test-model",
+			"smallModel": "test-model",
+			"extraHeaders": map[string]string{
+				"X-Trace-Source": "feishu-bot",
+			},
+		},
+		"projects": projects,
+		"groups":   groups,
+		"dms": []map[string]any{{
+			"userId":     "ou_owner",
+			"projectId":  "proj-a",
+			"adoptRoots": []string{work},
+		}},
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		b.Fatal(err)
+	}
+	cfgPath := filepath.Join(b.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, data, 0600); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := config.Load(cfgPath); err != nil {
+		b.Fatalf("benchmark fixture config invalid: %v", err)
+	}
+	return cfgPath
+}
+
+func BenchmarkHookNoopStop(b *testing.B) {
+	cfgPath := writeBenchmarkHookConfig(b)
+	claudeStopPayload, _ := json.Marshal(claudeStopInput{
+		SessionID:            "bench-session-1234",
+		LastAssistantMessage: strings.Repeat("The refactoring completed cleanly and all tests pass.\n", 128),
+		TranscriptPath:       "/nonexistent/transcript.jsonl",
+		CWD:                  "/workspace/project",
+	})
+	agyStopPayload, _ := json.Marshal(agyStopInput{
+		ConversationID:    "bench-conv-1234",
+		TranscriptPath:    "/nonexistent/transcript.jsonl",
+		TerminationReason: "NO_TOOL_CALL",
+	})
+	claudePromptPayload, _ := json.Marshal(claudePromptInput{
+		SessionID: "bench-session-1234",
+		Prompt:    "explain how the caching layer works in this repository",
+	})
+
+	b.Run("claude_stop", func(b *testing.B) {
+		var out bytes.Buffer
+		opts := Options{Command: "hook", HookHarness: "claude", HookEvent: "stop", ConfigPath: cfgPath}
+		reader := bytes.NewReader(claudeStopPayload)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			reader.Reset(claudeStopPayload)
+			out.Reset()
+			if err := runHook(context.Background(), opts, reader, &out); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("agy_stop", func(b *testing.B) {
+		var out bytes.Buffer
+		opts := Options{Command: "hook", HookHarness: "agy", HookEvent: "stop", ConfigPath: cfgPath}
+		reader := bytes.NewReader(agyStopPayload)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			reader.Reset(agyStopPayload)
+			out.Reset()
+			if err := runHook(context.Background(), opts, reader, &out); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("claude_prompt", func(b *testing.B) {
+		var out bytes.Buffer
+		opts := Options{Command: "hook", HookHarness: "claude", HookEvent: "prompt", ConfigPath: cfgPath}
+		reader := bytes.NewReader(claudePromptPayload)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			reader.Reset(claudePromptPayload)
+			out.Reset()
+			if err := runHook(context.Background(), opts, reader, &out); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("config_load_baseline", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := config.Load(cfgPath); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
