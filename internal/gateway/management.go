@@ -143,7 +143,7 @@ func (g *Gateway) statusView(r core.Room) (core.Args, error) {
 		if r.DMUser != "" {
 			if record, found, err := g.store.AdoptedTopicByRoom(r.Key); err == nil && found {
 				holder := record.State == store.AdoptedOpen && saved != nil && saved.ID == record.Session && g.holderAlive(record)
-				view["adoption"] = core.Args{"state": record.State, "native": record.Native, "root": record.Root, "thread": record.Thread, "name": record.SessionName, "holderActive": holder, "holderPid": record.HolderPID}
+				view["adoption"] = core.Args{"state": record.State, "native": record.Native, "root": record.Root, "thread": record.Thread, "name": record.SessionName, "harness": record.EffectiveHarness(), "holderActive": holder, "holderPid": record.HolderPID}
 				if holder {
 					view["phase"] = "awaiting_terminal_exit"
 				} else if record.State != store.AdoptedOpen {
@@ -301,6 +301,9 @@ func (g *Gateway) management(cmd, arg string, r core.Room, actor string) (string
 				name = core.ShortNative(stringArg(adoption, "native"))
 			}
 			text += "\n本地会话名：" + name
+			if stringArg(adoption, "harness") == "agy" {
+				text += "\n本地客户端：Antigravity (agy)（仅在线终端中继）"
+			}
 			holder := "否"
 			if boolArg(adoption, "holderActive") {
 				holder = "是"

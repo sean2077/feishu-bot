@@ -18,26 +18,27 @@ import (
 	"github.com/sean2077/feishu-bot/internal/workspace"
 )
 
-const attachHelp = `Adopt the current local Claude Code session into a Feishu DM topic.
+const attachHelp = `Adopt the current local session (Claude Code or Antigravity) into a Feishu DM topic.
 
 Usage:
-  feishu-bot attach --config PATH [--user OPEN_ID] [--title TEXT]
-                    [--summary-file PATH|-] [--native ID] [--holder-pid PID]
-                    [--name NAME] [--json]
+  feishu-bot attach [--config PATH] [--user OPEN_ID] [--title TEXT]
+                    [--summary-file PATH|- | --from-transcript] [--native ID]
+                    [--holder-pid PID] [--harness claude|agy] [--cwd PATH]
+                    [--transcript-path PATH] [--name NAME] [--quiet|-q] [--json]
 
-Defaults come from the running Claude Code environment:
-  --native     $CLAUDE_CODE_SESSION_ID
-  --holder-pid $CLAUDE_PID
-The session display name is read from
-$CLAUDE_CONFIG_DIR/sessions/<holder-pid>.json only when its sessionId matches
-the native ID; --name overrides it.
-The working directory is read from the native transcript below the inherited
-Claude configuration directory, never from the shell's current directory. The
-gateway must already be running; this command never starts it.
+Defaults come from the running session environment:
+  --harness    auto-detected (CLAUDE_CODE_SESSION_ID -> claude; ANTIGRAVITY_CONVERSATION_ID -> agy)
+  --native     $CLAUDE_CODE_SESSION_ID or $ANTIGRAVITY_CONVERSATION_ID
+  --holder-pid $CLAUDE_PID (for claude) or Pane Registry / ancestor PID (for agy)
+  --config     $FEISHU_BOT_CONFIG, then ~/.feishu-bot/config.json
 
-The summary is written by the agent and appears in the first topic reply. The
-topic is created in the configured DM. Only the DM owner may use it. On
-Windows, Git Bash rewrites arguments that start with '/': set
+For Claude Code, the working directory is read from the native transcript below
+the inherited Claude configuration directory, never from the shell's current
+directory. For Antigravity (agy), the topic uses live terminal relay only and
+does not take over in the gateway after the terminal exits. The gateway must
+already be running; this command never starts it.
+
+On Windows, Git Bash rewrites arguments that start with '/': set
 MSYS_NO_PATHCONV=1 before passing such text, for example a title.
 `
 
@@ -151,6 +152,12 @@ func printAttachResult(out io.Writer, o Options, result core.AttachResult) error
 		if _, err = fmt.Fprintln(out, string(data)); err != nil {
 			return err
 		}
+	} else if o.Quiet {
+		if result.OK {
+			_, _ = fmt.Fprintf(out, "ok thread=%s root=%s\n", result.ThreadID, result.RootMessageID)
+		} else {
+			_, _ = fmt.Fprintf(out, "err state=%s %s\n", valueOr(result.State, "error"), result.Error)
+		}
 	} else {
 		if result.OK {
 			_, _ = fmt.Fprintf(out, "Adopted into a Feishu DM topic.\nChat: %s\nRoot message: %s\nThread: %s\n", result.ChatID, result.RootMessageID, result.ThreadID)
@@ -189,67 +196,282 @@ func valueOr(value, fallback string) string {
 	return value
 }
 
+func resolveHarness(explicit, explicitNative string) string {
+	if h := strings.ToLower(strings.TrimSpace(explicit)); h != "" {
+		return h
+	}
+	if strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID")) != "" {
+		return "claude"
+	}
+	if nativeID := strings.TrimSpace(explicitNative); nativeID != "" {
+		if strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")) == nativeID {
+			return "agy"
+		}
+		return "claude"
+	}
+	if strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")) != "" {
+		return "agy"
+	}
+	return "claude"
+}
+
+type agySessionInfo struct {
+	HolderPID      int
+	HolderStarted  int64
+	CWD            string
+	SessionName    string
+	TranscriptPath string
+	LSAddress      string
+	CSRFToken      string
+	AgyBin         string
+}
+
+func resolveAgySessionInfo(nativeID string, o Options) (agySessionInfo, error) {
+	expectedPID := 0
+	if o.AttachHolderSet {
+		expectedPID = o.AttachHolderPID
+	}
+	paneEntry, paneStarted, hasPane := native.FindLivePaneEntry("", "agy", nativeID, expectedPID, 0)
+	info := agySessionInfo{}
+	if o.AttachHolderSet {
+		info.HolderPID = o.AttachHolderPID
+	} else if raw := strings.TrimSpace(os.Getenv("ANTIGRAVITY_PID")); raw != "" {
+		pid, err := parseNonNegativePID(raw)
+		if err != nil {
+			return info, err
+		}
+		info.HolderPID = pid
+	} else if hasPane && paneEntry.PID > 0 {
+		info.HolderPID = paneEntry.PID
+		info.HolderStarted = paneStarted
+	} else {
+		info.HolderPID = findAncestorPID("agy", "antigravity-cli")
+	}
+	if info.HolderPID > 0 && info.HolderStarted == 0 {
+		if started, ok := process.StartTime(info.HolderPID); ok {
+			info.HolderStarted = started
+		}
+	}
+	info.CWD = strings.TrimSpace(o.AttachCWD)
+	if info.CWD == "" && hasPane {
+		info.CWD = strings.TrimSpace(paneEntry.CWD)
+	}
+	if info.CWD == "" {
+		if wd, err := os.Getwd(); err == nil {
+			info.CWD = wd
+		}
+	}
+	if name := strings.Join(strings.Fields(o.AttachName), " "); name != "" {
+		info.SessionName = clipRunes(name, core.AdoptNameRunes)
+	} else if hasPane && strings.TrimSpace(paneEntry.SessionName) != "" {
+		info.SessionName = clipRunes(strings.Join(strings.Fields(paneEntry.SessionName), " "), core.AdoptNameRunes)
+	}
+	info.TranscriptPath = strings.TrimSpace(o.TranscriptPath)
+	if info.TranscriptPath == "" && hasPane {
+		info.TranscriptPath = strings.TrimSpace(paneEntry.TranscriptPath)
+	}
+	info.LSAddress = strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS"))
+	if info.LSAddress == "" && hasPane {
+		info.LSAddress = strings.TrimSpace(paneEntry.Native.LSAddress)
+	}
+	info.CSRFToken = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CSRF_TOKEN"))
+	if info.CSRFToken == "" && hasPane {
+		info.CSRFToken = strings.TrimSpace(paneEntry.Native.CSRFToken)
+	}
+	if bin := strings.TrimSpace(os.Getenv("ANTIGRAVITY_AGENTAPI_EXE")); bin != "" {
+		ext := strings.ToLower(filepath.Ext(bin))
+		if ext != ".cmd" && ext != ".bat" {
+			info.AgyBin = bin
+		}
+	}
+	return info, nil
+}
+
+func readTranscriptText(harness, configDir, nativeID, explicitPath string) (string, error) {
+	path := strings.TrimSpace(explicitPath)
+	var text string
+	var err error
+	if harness == "agy" {
+		if path == "" {
+			if entry, _, ok := native.FindLivePaneEntry("", "agy", nativeID, 0, 0); ok {
+				path = strings.TrimSpace(entry.TranscriptPath)
+			}
+		}
+		if path == "" {
+			path, err = native.LocateAgyTranscript("", nativeID)
+			if err != nil {
+				return "", err
+			}
+		}
+		text, err = native.LastAgyAssistantText(path)
+	} else {
+		if path == "" {
+			if configDir == "" {
+				if _, dir, _, cfgErr := workspace.InheritedConfig(); cfgErr == nil {
+					configDir = dir
+				}
+			}
+			if configDir == "" {
+				return "", errors.New("cannot locate Claude Code configuration directory")
+			}
+			tr, locErr := native.LocateTranscript(configDir, nativeID)
+			if locErr != nil {
+				return "", locErr
+			}
+			path = tr.Path
+		}
+		text, err = native.LastAssistantText(path)
+	}
+	if err != nil {
+		return "", err
+	}
+	return clipUTF8Bytes(text, topicTextLimit), nil
+}
+
+func resolveClaudeInboxCredentials(nativeID string, holderPID int, holderStarted int64) (string, string) {
+	socket := strings.TrimSpace(os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET"))
+	token := os.Getenv("CLAUDE_CODE_MESSAGING_TOKEN")
+	if socket != "" && token != "" {
+		return socket, token
+	}
+	if entry, _, ok := native.FindLivePaneEntry("", "claude", nativeID, holderPID, holderStarted); ok {
+		regSock := strings.TrimSpace(entry.Native.MessagingSocket)
+		regTok := strings.TrimSpace(entry.Native.MessagingToken)
+		if regSock != "" && regTok != "" && (socket == "" || socket == regSock) {
+			return regSock, regTok
+		}
+	}
+	return socket, token
+}
+
 func runAttach(ctx context.Context, c core.Config, o Options, out io.Writer) error {
+	if o.DeleteSummaryFile && o.AttachSummaryFile != "" && o.AttachSummaryFile != "-" {
+		defer func() { _ = os.Remove(o.AttachSummaryFile) }()
+	}
 	user, err := attachTarget(c, o)
 	if err != nil {
 		return err
 	}
-	nativeID := o.AttachNative
+	harness := resolveHarness(o.Harness, o.AttachNative)
+	nativeID := strings.TrimSpace(o.AttachNative)
 	if nativeID == "" {
-		nativeID = strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
+		if harness == "agy" {
+			nativeID = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+		} else {
+			nativeID = strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
+		}
 	}
 	if nativeID == "" {
+		if harness == "agy" {
+			return errors.New("not running inside Antigravity (agy); pass --native")
+		}
 		return errors.New("not running inside Claude Code; pass --native")
 	}
-	holderPID := o.AttachHolderPID
-	if !o.AttachHolderSet {
-		raw := strings.TrimSpace(os.Getenv("CLAUDE_PID"))
-		if raw == "" {
-			return errors.New("not running inside Claude Code; pass --holder-pid")
+	if !core.ValidThreadRoot(nativeID) {
+		return errors.New("--native is not a valid session ID")
+	}
+
+	var (
+		holderPID       int
+		holderStarted   int64
+		cwd             string
+		name            string
+		configDir       string
+		transcriptPath  = strings.TrimSpace(o.TranscriptPath)
+		messagingSocket string
+		messagingToken  string
+		agyLSAddress    string
+		agyCSRFToken    string
+		agyBin          string
+	)
+	if harness == "agy" {
+		info, infoErr := resolveAgySessionInfo(nativeID, o)
+		if infoErr != nil {
+			return infoErr
 		}
-		holderPID, err = parseNonNegativePID(raw)
+		holderPID, holderStarted = info.HolderPID, info.HolderStarted
+		if err = gatewayRunning(c.DataDir); err != nil {
+			return err
+		}
+		if info.CWD == "" {
+			return errors.New("agy attach requires a working directory; pass --cwd")
+		}
+		cwd, err = workspace.PhysicalDirectory(info.CWD)
+		if err != nil {
+			return errors.New("local session working directory is not available")
+		}
+		if !c.AdoptWorkAllowed(user, cwd) {
+			return errors.New("local session working directory is outside the configured adoptRoots")
+		}
+		name = info.SessionName
+		if transcriptPath == "" {
+			transcriptPath = info.TranscriptPath
+		}
+		agyLSAddress, agyCSRFToken, agyBin = info.LSAddress, info.CSRFToken, info.AgyBin
+	} else {
+		holderPID = o.AttachHolderPID
+		if !o.AttachHolderSet {
+			raw := strings.TrimSpace(os.Getenv("CLAUDE_PID"))
+			if raw == "" {
+				return errors.New("not running inside Claude Code; pass --holder-pid")
+			}
+			holderPID, err = parseNonNegativePID(raw)
+			if err != nil {
+				return err
+			}
+		}
+		if holderPID > 0 {
+			if started, ok := process.StartTime(holderPID); ok {
+				holderStarted = started
+			}
+		}
+		if err = gatewayRunning(c.DataDir); err != nil {
+			return err
+		}
+		_, configDir, _, err = workspace.InheritedConfig()
+		if err != nil {
+			return err
+		}
+		transcript, locErr := native.LocateTranscript(configDir, nativeID)
+		if locErr != nil {
+			return locErr
+		}
+		cwd, err = workspace.PhysicalDirectory(transcript.CWD)
+		if err != nil {
+			return errors.New("local session working directory is not available")
+		}
+		if !native.SameProjectDir(native.EncodeProjectDir(cwd), filepath.Base(filepath.Dir(transcript.Path))) {
+			return errors.New("local session physical working directory does not match its transcript project directory (symlink or case difference); restart Claude Code from the physical path before adopting")
+		}
+		if !c.AdoptWorkAllowed(user, cwd) {
+			return errors.New("local session working directory is outside the configured adoptRoots")
+		}
+		if transcriptPath == "" {
+			transcriptPath = transcript.Path
+		}
+		name = adoptSessionName(o.AttachName, configDir, holderPID, nativeID)
+		messagingSocket, messagingToken = resolveClaudeInboxCredentials(nativeID, holderPID, holderStarted)
+	}
+
+	var summary string
+	if o.FromTranscript {
+		summary, err = readTranscriptText(harness, configDir, nativeID, transcriptPath)
+		if err != nil {
+			return err
+		}
+	} else {
+		summary, err = readAttachSummary(o.AttachSummaryFile)
 		if err != nil {
 			return err
 		}
 	}
-	holderStarted := int64(0)
-	if holderPID > 0 {
-		if started, ok := process.StartTime(holderPID); ok {
-			holderStarted = started
-		}
-	}
-	if err = gatewayRunning(c.DataDir); err != nil {
-		return err
-	}
-	_, configDir, _, err := workspace.InheritedConfig()
-	if err != nil {
-		return err
-	}
-	transcript, err := native.LocateTranscript(configDir, nativeID)
-	if err != nil {
-		return err
-	}
-	cwd, err := workspace.PhysicalDirectory(transcript.CWD)
-	if err != nil {
-		return errors.New("local session working directory is not available")
-	}
-	if !native.SameProjectDir(native.EncodeProjectDir(cwd), filepath.Base(filepath.Dir(transcript.Path))) {
-		return errors.New("local session physical working directory does not match its transcript project directory (symlink or case difference); restart Claude Code from the physical path before adopting")
-	}
-	if !c.AdoptWorkAllowed(user, cwd) {
-		return errors.New("local session working directory is outside the configured adoptRoots")
-	}
-	summary, err := readAttachSummary(o.AttachSummaryFile)
-	if err != nil {
-		return err
-	}
-	name := adoptSessionName(o.AttachName, configDir, holderPID, nativeID)
 	req := core.AttachRequest{
 		Kind:            core.ControlKindAttach,
 		ID:              core.NewID(),
 		At:              time.Now().UnixMilli(),
 		User:            user,
 		Native:          nativeID,
+		Harness:         harness,
 		CWD:             cwd,
 		HolderPID:       holderPID,
 		HolderStarted:   holderStarted,
@@ -257,8 +479,11 @@ func runAttach(ctx context.Context, c core.Config, o Options, out io.Writer) err
 		SessionName:     name,
 		Summary:         clipRunes(summary, core.AdoptSummaryRunes),
 		ConfigPath:      o.ConfigPath,
-		MessagingSocket: strings.TrimSpace(os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET")),
-		MessagingToken:  os.Getenv("CLAUDE_CODE_MESSAGING_TOKEN"),
+		MessagingSocket: messagingSocket,
+		MessagingToken:  messagingToken,
+		AgyLSAddress:    agyLSAddress,
+		AgyCSRFToken:    agyCSRFToken,
+		AgyBin:          agyBin,
 	}
 	if _, err = writeAttachRequest(c.DataDir, req); err != nil {
 		return err

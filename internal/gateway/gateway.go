@@ -197,6 +197,7 @@ type Gateway struct {
 	adoptLocks                                                   keyedLocks
 	adoptEndpoints                                               map[string]adoptEndpoint
 	adoptSender                                                  func(context.Context, string, string, string) (native.InboxOutcome, error)
+	agySender                                                    func(context.Context, string, string, string, string, string) (native.InboxOutcome, error)
 	selfExe                                                      string
 	exeLookup                                                    func(string) (string, error)
 	retryConfirmMu                                               sync.Mutex
@@ -213,6 +214,7 @@ func New(c core.Config, st *store.Store, tr core.Transport, factory core.WorkerF
 	g := &Gateway{config: c, store: st, transport: tr, factory: factory, logger: log, ctx: ctx, cancel: cancel,
 		actions: map[string]*actionExecution{}, actionRunner: runActionCommand, slots: map[string]*slot{}, rates: map[string][]int64{}, waiting: map[string]bool{}, profileWait: map[string]string{}, launchFailure: map[string]map[string]bool{}, wakes: map[string]*dispatchWake{}, imageTimers: map[string]imageWake{}, outActive: map[string]bool{}, outCursor: map[string]outputCursor{}, stopBlocked: map[string]bool{}, identityLost: map[string]bool{}, stopHeld: map[string]int{}, receiptActive: map[string]*dispatchWake{}, approvals: map[string]*approval{}, otherBotRounds: map[string]otherBotRound{}, adoptNotice: map[string]bool{}, discoverCache: map[string]holderDiscovery{}, adoptEndpoints: map[string]adoptEndpoint{}, retryConfirm: map[string]int64{}, exportFailures: map[string]string{}}
 	g.adoptSender = native.SendInbox
+	g.agySender = native.SendAgy
 	g.exeLookup = exec.LookPath
 	if exe, err := os.Executable(); err == nil {
 		g.selfExe = exe
@@ -583,6 +585,11 @@ func (g *Gateway) Message(ctx context.Context, original core.Message) error {
 			return relayErr
 		}
 	}
+	if room.AdoptedState == store.AdoptedOpen && room.DMUser != "" {
+		if g.handleAgyUnrelayed(room, m) {
+			return nil
+		}
+	}
 	supplementTo := ""
 	if cmd == "/btw" || cmd == "/ps" {
 		if arg == "" {
@@ -708,7 +715,7 @@ func (g *Gateway) Message(ctx context.Context, original core.Message) error {
 		// never start a second writer; dispatch is also gated as a safety net.
 		g.acceptReceipt(room, session.ID, m)
 		notice := adoptedHolderNotice
-		if endpoint, ok := g.endpointFor(room.Key); !ok || endpoint.Socket == "" || endpoint.Token == "" {
+		if endpoint, ok := g.endpointFor(room.Key); !ok || !endpoint.persistable() {
 			notice = adoptedHolderNoRelayNotice
 		}
 		g.notifyAdoptOnce("holder:"+room.Key, room, notice, &m)

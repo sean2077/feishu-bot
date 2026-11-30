@@ -46,14 +46,15 @@ func TopicAppLink(chatID, threadID string) string {
 }
 
 // AttachRequest is the local control-channel request that adopts one running
-// Claude Code session into a Feishu DM topic. It is written by the CLI below
-// the gateway data directory (mode 0700) and never contains credentials.
+// local session (Claude Code or Antigravity) into a Feishu DM topic. It is
+// written by the CLI below the gateway data directory (mode 0700).
 type AttachRequest struct {
 	Kind            string `json:"kind,omitempty"`
 	ID              string `json:"id"`
 	At              int64  `json:"at"`
 	User            string `json:"user"`
 	Native          string `json:"native"`
+	Harness         string `json:"harness,omitempty"`
 	CWD             string `json:"cwd,omitempty"`
 	HolderPID       int    `json:"holderPid,omitempty"`
 	HolderStarted   int64  `json:"holderStarted,omitempty"`
@@ -63,6 +64,9 @@ type AttachRequest struct {
 	ConfigPath      string `json:"configPath,omitempty"`
 	MessagingSocket string `json:"messagingSocket,omitempty"`
 	MessagingToken  string `json:"messagingToken,omitempty"`
+	AgyLSAddress    string `json:"agyLsAddress,omitempty"`
+	AgyCSRFToken    string `json:"agyCsrfToken,omitempty"`
+	AgyBin          string `json:"agyBin,omitempty"`
 }
 
 // AttachResult is the gateway's answer to AttachRequest. State is empty for a
