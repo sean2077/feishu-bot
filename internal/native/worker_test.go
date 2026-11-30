@@ -23,6 +23,9 @@ func TestMain(m *testing.M) {
 		fakeClaude()
 		os.Exit(0)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "agentapi" {
+		os.Exit(fakeAgyRelay(os.Args[1:]))
+	}
 	if len(os.Args) > 2 && os.Args[1] == "feishu-fixture-child" {
 		for {
 			_ = writeFixtureFile(os.Args[2], []byte(time.Now().Format(time.RFC3339Nano)))

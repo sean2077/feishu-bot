@@ -27,9 +27,14 @@ type Options struct {
 	AttachNative, AttachName                   string
 	AttachHolderPID                            int
 	AttachHolderSet                            bool
+	AttachCWD                                  string
+	Harness, TranscriptPath                    string
+	FromTranscript, ArmNextStop, Quiet         bool
+	DeleteTextFile, DeleteSummaryFile          bool
 	TopicMessageID, TopicTextFile              string
 	TopicsNative                               string
 	TopicsAll                                  bool
+	HookHarness, HookEvent                     string
 
 	EnvFile  string
 	LogFile  string
@@ -160,6 +165,9 @@ func Parse(args []string) (Options, error) {
 			return o, errors.New("unknown topic command; use feishu-bot topic --help")
 		}
 		return parseTopicReply(args[2:], o)
+	}
+	if o.Command == "hook" {
+		return parseHook(args[1:], o)
 	}
 	switch o.Command {
 	case "help", "init", "doctor", "run", "topics":
@@ -326,6 +334,76 @@ func parseTop(args []string, o Options) (Options, error) {
 	return resolveOptions(&o)
 }
 
+func defaultAdoptConfigPath(o *Options) {
+	if !o.ConfigExplicit {
+		if env := strings.TrimSpace(os.Getenv("FEISHU_BOT_CONFIG")); env != "" {
+			o.ConfigPath = env
+		} else if home, err := os.UserHomeDir(); err == nil {
+			o.ConfigPath = filepath.Join(home, ".feishu-bot", "config.json")
+		}
+	}
+}
+
+func parseHarnessOption(value string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "claude":
+		return "claude", nil
+	case "agy":
+		return "agy", nil
+	default:
+		return "", errInvalidHarness()
+	}
+}
+
+func parseHook(args []string, o Options) (Options, error) {
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+		o.Command = "help"
+		o.Subcommand = "hook"
+		return o, nil
+	}
+	harness := strings.ToLower(strings.TrimSpace(args[0]))
+	if harness != "claude" && harness != "agy" {
+		return o, errors.New("unknown hook harness; use claude or agy")
+	}
+	if len(args) < 2 || args[1] == "--help" || args[1] == "-h" {
+		o.Command = "help"
+		o.Subcommand = "hook"
+		return o, nil
+	}
+	event := strings.ToLower(strings.TrimSpace(args[1]))
+	valid := (harness == "claude" && (event == "prompt" || event == "stop")) ||
+		(harness == "agy" && (event == "pre-invocation" || event == "stop"))
+	if !valid {
+		return o, errors.New("unknown hook event; see feishu-bot hook --help")
+	}
+	o.HookHarness = harness
+	o.HookEvent = event
+	seen := map[string]bool{}
+	for i := 2; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--help" || arg == "-h" {
+			o.Command = "help"
+			o.Subcommand = "hook"
+			return o, nil
+		}
+		if arg == "--config" || strings.HasPrefix(arg, "--config=") {
+			if err := mark(seen, "--config"); err != nil {
+				return o, err
+			}
+			value, _, err := takeValue(args, &i, arg, "--config")
+			if err != nil {
+				return o, errors.New("--config requires a file path")
+			}
+			o.ConfigPath = value
+			o.ConfigExplicit = true
+			continue
+		}
+		return o, errors.New("unexpected option; see feishu-bot hook --help")
+	}
+	defaultAdoptConfigPath(&o)
+	return resolveOptions(&o)
+}
+
 func parseAdoptFlags(args []string, o Options, sub string) (Options, error) {
 	seen := map[string]bool{}
 	for i := 0; i < len(args); i++ {
@@ -336,7 +414,15 @@ func parseAdoptFlags(args []string, o Options, sub string) (Options, error) {
 			return o, nil
 		}
 		matched := false
-		for name, dst := range map[string]*string{"--config": &o.ConfigPath, "--user": &o.AttachUser, "--title": &o.AttachTitle, "--native": &o.AttachNative, "--name": &o.AttachName} {
+		for name, dst := range map[string]*string{
+			"--config":          &o.ConfigPath,
+			"--user":            &o.AttachUser,
+			"--title":           &o.AttachTitle,
+			"--native":          &o.AttachNative,
+			"--name":            &o.AttachName,
+			"--cwd":             &o.AttachCWD,
+			"--transcript-path": &o.TranscriptPath,
+		} {
 			if arg == name || strings.HasPrefix(arg, name+"=") {
 				if err := mark(seen, name); err != nil {
 					return o, err
@@ -357,6 +443,19 @@ func parseAdoptFlags(args []string, o Options, sub string) (Options, error) {
 			continue
 		}
 		switch {
+		case arg == "--harness" || strings.HasPrefix(arg, "--harness="):
+			if err := mark(seen, "--harness"); err != nil {
+				return o, err
+			}
+			value, _, err := takeValue(args, &i, arg, "--harness")
+			if err != nil {
+				return o, err
+			}
+			h, err := parseHarnessOption(value)
+			if err != nil {
+				return o, err
+			}
+			o.Harness = h
 		case arg == "--summary-file" || strings.HasPrefix(arg, "--summary-file="):
 			if err := mark(seen, "--summary-file"); err != nil {
 				return o, err
@@ -387,6 +486,26 @@ func parseAdoptFlags(args []string, o Options, sub string) (Options, error) {
 			}
 			o.AttachHolderPID = pid
 			o.AttachHolderSet = true
+		case arg == "--from-transcript":
+			if err := mark(seen, "--from-transcript"); err != nil {
+				return o, err
+			}
+			o.FromTranscript = true
+		case arg == "--arm-next-stop" && sub == "notify":
+			if err := mark(seen, "--arm-next-stop"); err != nil {
+				return o, err
+			}
+			o.ArmNextStop = true
+		case arg == "--delete-summary-file":
+			if err := mark(seen, "--delete-summary-file"); err != nil {
+				return o, err
+			}
+			o.DeleteSummaryFile = true
+		case arg == "--quiet" || arg == "-q":
+			if err := mark(seen, "--quiet"); err != nil {
+				return o, err
+			}
+			o.Quiet = true
 		case arg == "--json":
 			if o.JSON {
 				return o, errors.New("--json may only be specified once")
@@ -396,6 +515,13 @@ func parseAdoptFlags(args []string, o Options, sub string) (Options, error) {
 			return o, fmt.Errorf("unexpected option; see feishu-bot %s --help", sub)
 		}
 	}
+	if o.FromTranscript && o.AttachSummaryFile != "" {
+		return o, errors.New("--from-transcript cannot be combined with --summary-file")
+	}
+	if o.ArmNextStop && (o.AttachSummaryFile != "" || o.FromTranscript) {
+		return o, errors.New("--arm-next-stop cannot be combined with --summary-file or --from-transcript")
+	}
+	defaultAdoptConfigPath(&o)
 	return resolveOptions(&o)
 }
 
@@ -413,7 +539,12 @@ func parseTopicReply(args []string, o Options) (Options, error) {
 			return o, nil
 		}
 		matched := false
-		for name, dst := range map[string]*string{"--config": &o.ConfigPath, "--native": &o.AttachNative, "--message-id": &o.TopicMessageID} {
+		for name, dst := range map[string]*string{
+			"--config":          &o.ConfigPath,
+			"--native":          &o.AttachNative,
+			"--message-id":      &o.TopicMessageID,
+			"--transcript-path": &o.TranscriptPath,
+		} {
 			if arg == name || strings.HasPrefix(arg, name+"=") {
 				if err := mark(seen, name); err != nil {
 					return o, err
@@ -434,6 +565,19 @@ func parseTopicReply(args []string, o Options) (Options, error) {
 			continue
 		}
 		switch {
+		case arg == "--harness" || strings.HasPrefix(arg, "--harness="):
+			if err := mark(seen, "--harness"); err != nil {
+				return o, err
+			}
+			value, _, err := takeValue(args, &i, arg, "--harness")
+			if err != nil {
+				return o, err
+			}
+			h, err := parseHarnessOption(value)
+			if err != nil {
+				return o, err
+			}
+			o.Harness = h
 		case arg == "--text-file" || strings.HasPrefix(arg, "--text-file="):
 			if err := mark(seen, "--text-file"); err != nil {
 				return o, err
@@ -450,6 +594,21 @@ func parseTopicReply(args []string, o Options) (Options, error) {
 				return o, errors.New("--text-file requires a path or -")
 			}
 			o.TopicTextFile = value
+		case arg == "--from-transcript":
+			if err := mark(seen, "--from-transcript"); err != nil {
+				return o, err
+			}
+			o.FromTranscript = true
+		case arg == "--delete-text-file":
+			if err := mark(seen, "--delete-text-file"); err != nil {
+				return o, err
+			}
+			o.DeleteTextFile = true
+		case arg == "--quiet" || arg == "-q":
+			if err := mark(seen, "--quiet"); err != nil {
+				return o, err
+			}
+			o.Quiet = true
 		case arg == "--json":
 			if o.JSON {
 				return o, errors.New("--json may only be specified once")
@@ -459,13 +618,10 @@ func parseTopicReply(args []string, o Options) (Options, error) {
 			return o, errors.New("unexpected option; see feishu-bot topic reply --help")
 		}
 	}
-	if !o.ConfigExplicit {
-		if env := strings.TrimSpace(os.Getenv("FEISHU_BOT_CONFIG")); env != "" {
-			o.ConfigPath = env
-		} else if home, err := os.UserHomeDir(); err == nil {
-			o.ConfigPath = filepath.Join(home, ".feishu-bot", "config.json")
-		}
+	if o.FromTranscript && o.TopicTextFile != "" {
+		return o, errors.New("--from-transcript cannot be combined with --text-file")
 	}
+	defaultAdoptConfigPath(&o)
 	return resolveOptions(&o)
 }
 

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sean2077/feishu-bot/internal/native"
 	"github.com/sean2077/feishu-bot/internal/process"
 	"github.com/sean2077/feishu-bot/internal/store"
 	"github.com/sean2077/feishu-bot/internal/workspace"
@@ -16,19 +17,44 @@ import (
 
 const holderDiscoveryTTL = 30 * time.Second
 
-// liveHolder is a running interactive Claude Code process that resumes an
-// adopted native session but never re-registered after restarting.
+// liveHolder is a running interactive local terminal process (Claude Code or
+// Antigravity) that owns an adopted native session.
 type liveHolder struct {
-	PID     int
-	Started int64
-	Socket  string
-	Token   string
+	PID          int
+	Started      int64
+	Harness      string
+	Socket       string
+	Token        string
+	AgyLSAddress string
+	AgyCSRFToken string
 }
 
 // relay reports whether the discovered terminal can receive forwarded topic
 // messages. A live terminal without a relay credential still owns the session:
 // the gateway queues its input but must never start a second writer.
-func (h liveHolder) relay() bool { return h.Socket != "" && h.Token != "" }
+func (h liveHolder) relay() bool {
+	if h.Harness == "agy" {
+		return h.AgyLSAddress != "" && h.AgyCSRFToken != ""
+	}
+	return h.Socket != "" && h.Token != ""
+}
+
+func (h liveHolder) endpoint(nativeID string) adoptEndpoint {
+	if h.Harness == "agy" {
+		return adoptEndpoint{
+			Harness:      "agy",
+			AgyLSAddress: h.AgyLSAddress,
+			AgyCSRFToken: h.AgyCSRFToken,
+			Native:       nativeID,
+		}
+	}
+	return adoptEndpoint{
+		Harness: "claude",
+		Socket:  h.Socket,
+		Token:   h.Token,
+		Native:  nativeID,
+	}
+}
 
 type holderDiscovery struct {
 	at     time.Time
@@ -60,43 +86,79 @@ func (g *Gateway) discoverAdoptedHolder(record store.AdoptedTopic) (liveHolder, 
 	if ok && now.Sub(cached.at) < holderDiscoveryTTL {
 		return cached.holder, cached.found
 	}
-	holder, found := discoverLiveHolder(record.Native, readProcessEnvironment)
+	var holder liveHolder
+	var found bool
+	if record.EffectiveHarness() == "agy" {
+		holder, found = discoverAgyHolder(record.Native)
+	} else {
+		holder, found = discoverLiveHolder(record.Native, readProcessEnvironment)
+	}
 	g.discoverMu.Lock()
 	g.discoverCache[record.Native] = holderDiscovery{at: now, holder: holder, found: found}
 	g.discoverMu.Unlock()
 	return holder, found
 }
 
-// discoverLiveHolder scans Claude Code's session registry. It accepts only
-// interactive CLI processes: gateway SDK workers appear in the same registry
-// and must never be mistaken for the user's terminal.
-func discoverLiveHolder(native string, env func(int) map[string]string) (liveHolder, bool) {
-	_, configDir, _, err := workspace.InheritedConfig()
-	if err != nil {
+// discoverAgyHolder looks for a live Antigravity (agy) terminal session in
+// Pane Registry v1 matching nativeID.
+func discoverAgyHolder(nativeID string) (liveHolder, bool) {
+	entry, started, ok := native.FindLivePaneEntry("", "agy", nativeID, 0, 0)
+	if !ok {
 		return liveHolder{}, false
 	}
-	files, _ := filepath.Glob(filepath.Join(configDir, "sessions", "*.json"))
+	return liveHolder{
+		PID:          entry.PID,
+		Started:      started,
+		Harness:      "agy",
+		AgyLSAddress: strings.TrimSpace(entry.Native.LSAddress),
+		AgyCSRFToken: strings.TrimSpace(entry.Native.CSRFToken),
+	}, true
+}
+
+// discoverLiveHolder scans Claude Code's session registry and Pane Registry v1.
+// It accepts only interactive CLI processes: gateway SDK workers appear in the
+// same registry and must never be mistaken for the user's terminal.
+func discoverLiveHolder(nativeID string, env func(int) map[string]string) (liveHolder, bool) {
+	nonCLI := map[int]bool{}
 	var best sessionRegistryEntry
 	found := false
-	for _, path := range files {
-		data, err := os.ReadFile(path)
-		if err != nil || len(data) > 64<<10 {
-			continue
-		}
-		var entry sessionRegistryEntry
-		if json.Unmarshal(data, &entry) != nil || entry.SessionID != native || entry.PID <= 0 {
-			continue
-		}
-		if entry.Entrypoint != "cli" || entry.Status == "exited" || !process.Alive(entry.PID) {
-			continue
-		}
-		if !found || entry.UpdatedAt > best.UpdatedAt {
-			best, found = entry, true
+	if _, configDir, _, err := workspace.InheritedConfig(); err == nil {
+		files, _ := filepath.Glob(filepath.Join(configDir, "sessions", "*.json"))
+		for _, path := range files {
+			data, err := os.ReadFile(path)
+			if err != nil || len(data) > 64<<10 {
+				continue
+			}
+			var entry sessionRegistryEntry
+			if json.Unmarshal(data, &entry) != nil || entry.SessionID != nativeID || entry.PID <= 0 {
+				continue
+			}
+			if entry.Entrypoint != "cli" {
+				if entry.Status != "exited" && process.Alive(entry.PID) {
+					nonCLI[entry.PID] = true
+				}
+				continue
+			}
+			if entry.Status == "exited" || !process.Alive(entry.PID) {
+				continue
+			}
+			if !found || entry.UpdatedAt > best.UpdatedAt {
+				best, found = entry, true
+			}
 		}
 	}
 	if !found {
-		return liveHolder{}, false
+		entry, started, ok := native.FindLivePaneEntry("", "claude", nativeID, 0, 0)
+		if !ok || nonCLI[entry.PID] {
+			return liveHolder{}, false
+		}
+		holder := liveHolder{PID: entry.PID, Started: started, Harness: "claude"}
+		if sock, tok := strings.TrimSpace(entry.Native.MessagingSocket), strings.TrimSpace(entry.Native.MessagingToken); sock != "" && tok != "" {
+			holder.Socket, holder.Token = sock, tok
+		}
+		return holder, true
 	}
+	started, _ := process.StartTime(best.PID)
 	socket := strings.TrimSpace(best.MessagingSocket)
 	token := ""
 	if values := env(best.PID); values != nil {
@@ -105,8 +167,19 @@ func discoverLiveHolder(native string, env func(int) map[string]string) (liveHol
 			token = strings.TrimSpace(values["CLAUDE_CODE_MESSAGING_TOKEN"])
 		}
 	}
-	started, _ := process.StartTime(best.PID)
-	holder := liveHolder{PID: best.PID, Started: started}
+	if socket == "" || token == "" {
+		// Cross-platform fallback (especially Windows and macOS where /proc is
+		// absent): recover relay credentials from Pane Registry v1 only for the
+		// confirmed live interactive PID.
+		if entry, _, ok := native.FindLivePaneEntry("", "claude", nativeID, best.PID, started); ok {
+			regSock := strings.TrimSpace(entry.Native.MessagingSocket)
+			regTok := strings.TrimSpace(entry.Native.MessagingToken)
+			if regSock != "" && regTok != "" && (socket == "" || regSock == socket) {
+				socket, token = regSock, regTok
+			}
+		}
+	}
+	holder := liveHolder{PID: best.PID, Started: started, Harness: "claude"}
 	if socket != "" && token != "" {
 		holder.Socket, holder.Token = socket, token
 	}
@@ -195,7 +268,7 @@ func (g *Gateway) adoptDiscoveredHolder(roomKey string, record store.AdoptedTopi
 		return store.AdoptedTopic{}, false
 	}
 	if holder.relay() {
-		g.setAdoptEndpoint(roomKey, adoptEndpoint{Socket: holder.Socket, Token: holder.Token, Native: record.Native})
+		g.setAdoptEndpoint(roomKey, holder.endpoint(record.Native))
 	}
 	g.clearAdoptNotice(roomKey)
 	g.audit(roomKey, "adopted_holder_discovered", map[string]any{"native": record.Native, "pid": holder.PID, "relay": holder.relay()})

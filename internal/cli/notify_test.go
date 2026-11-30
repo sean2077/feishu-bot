@@ -92,6 +92,7 @@ func TestParseTopicsConfigDefaults(t *testing.T) {
 }
 
 func TestTopicReplyNative(t *testing.T) {
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "env-native")
 	if got, err := topicReplyNative(Options{}); err != nil || got != "env-native" {
 		t.Fatalf("env native = %q %v", got, err)
@@ -104,6 +105,11 @@ func TestTopicReplyNative(t *testing.T) {
 		t.Fatalf("invalid env native error = %v", err)
 	}
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "agy-conv-1")
+	if got, err := topicReplyNative(Options{}); err != nil || got != "agy-conv-1" {
+		t.Fatalf("agy env native = %q %v", got, err)
+	}
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
 	if _, err := topicReplyNative(Options{}); err == nil || !strings.Contains(err.Error(), "CLAUDE_CODE_SESSION_ID") {
 		t.Fatalf("missing native error = %v", err)
 	}

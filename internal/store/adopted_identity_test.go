@@ -44,13 +44,20 @@ PRAGMA user_version=5;`); err != nil {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"session_name", "title"} {
+	for _, name := range []string{"session_name", "title", "harness"} {
 		if !columns[name] {
 			t.Fatalf("adopted_topics migration omitted %s: %#v", name, columns)
 		}
 	}
 	record, found, err := s.AdoptedTopicByNative("native-old")
-	if err != nil || !found || record.SessionName != "" || record.Title != "" || record.State != AdoptedPending {
+	if err != nil || !found || record.SessionName != "" || record.Title != "" || record.Harness != "" || record.EffectiveHarness() != "claude" || record.State != AdoptedPending {
 		t.Fatalf("old row: %+v %v %v", record, found, err)
+	}
+	if err := s.SetAdoptionHarness("native-old", "agy"); err != nil {
+		t.Fatal(err)
+	}
+	updated, found, err := s.AdoptedTopicByNative("native-old")
+	if err != nil || !found || updated.Harness != "agy" || updated.EffectiveHarness() != "agy" {
+		t.Fatalf("updated harness row: %+v %v %v", updated, found, err)
 	}
 }

@@ -71,13 +71,25 @@ type AdoptedTopic struct {
 	SettingsPath string
 	Effort       string
 	ModelArg     string
+	// Harness identifies which local CLI owns this adopted session ("claude" or
+	// "agy"). Empty values on rows created before the column existed mean "claude".
+	Harness string
 }
 
-const adoptedCols = "native,user,coalesce(room,''),coalesce(session,''),thread,coalesce(root,''),work,coalesce(session_name,''),coalesce(title,''),holder_pid,holder_started,state,created,updated,last_active,coalesce(settings_path,''),coalesce(effort,''),coalesce(model_arg,'')"
+// EffectiveHarness returns the normalized harness name for this adoption.
+// Empty values default to "claude" for compatibility with existing databases.
+func (a AdoptedTopic) EffectiveHarness() string {
+	if a.Harness == "" {
+		return "claude"
+	}
+	return a.Harness
+}
+
+const adoptedCols = "native,user,coalesce(room,''),coalesce(session,''),thread,coalesce(root,''),work,coalesce(session_name,''),coalesce(title,''),holder_pid,holder_started,state,created,updated,last_active,coalesce(settings_path,''),coalesce(effort,''),coalesce(model_arg,''),coalesce(harness,'')"
 
 func adoptedRow(r scanner) (AdoptedTopic, error) {
 	var a AdoptedTopic
-	err := r.Scan(&a.Native, &a.User, &a.Room, &a.Session, &a.Thread, &a.Root, &a.Work, &a.SessionName, &a.Title, &a.HolderPID, &a.HolderStarted, &a.State, &a.Created, &a.Updated, &a.LastActive, &a.SettingsPath, &a.Effort, &a.ModelArg)
+	err := r.Scan(&a.Native, &a.User, &a.Room, &a.Session, &a.Thread, &a.Root, &a.Work, &a.SessionName, &a.Title, &a.HolderPID, &a.HolderStarted, &a.State, &a.Created, &a.Updated, &a.LastActive, &a.SettingsPath, &a.Effort, &a.ModelArg, &a.Harness)
 	return a, err
 }
 
@@ -225,6 +237,13 @@ func (s *Store) BeginAdoption(native, user, work string, holderPID int, holderSt
 func (s *Store) SetAdoptionLaunch(native, settingsPath, effort, modelArg string) error {
 	_, err := s.DB.Exec("UPDATE adopted_topics SET settings_path=?,effort=?,model_arg=?,updated=? WHERE native=?",
 		settingsPath, effort, modelArg, time.Now().UnixMilli(), native)
+	return err
+}
+
+// SetAdoptionHarness records the owning local CLI harness ("claude" or "agy").
+func (s *Store) SetAdoptionHarness(native, harness string) error {
+	_, err := s.DB.Exec("UPDATE adopted_topics SET harness=?,updated=? WHERE native=?",
+		harness, time.Now().UnixMilli(), native)
 	return err
 }
 

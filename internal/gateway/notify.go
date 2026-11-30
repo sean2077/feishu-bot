@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -13,6 +14,77 @@ import (
 	"github.com/sean2077/feishu-bot/internal/store"
 	"github.com/sean2077/feishu-bot/internal/workspace"
 )
+
+const truncatedAttachmentNote = "\n\n…（已截断，完整正文见附件）"
+
+func formatBoundedText(prefix, body, footer string, limit int) (string, bool) {
+	full := prefix + body + footer
+	if limit <= 0 || utf8.RuneCountInString(full) <= limit {
+		return full, false
+	}
+	prefixLen := utf8.RuneCountInString(prefix)
+	footerLen := utf8.RuneCountInString(footer)
+	noteLen := utf8.RuneCountInString(truncatedAttachmentNote)
+	if budget := limit - prefixLen - footerLen - noteLen; budget > 0 {
+		return prefix + cut(body, budget) + truncatedAttachmentNote + footer, true
+	}
+	if budget := limit - prefixLen - footerLen; budget > 0 {
+		return prefix + cut(body, budget) + footer, true
+	}
+	if budget := limit - footerLen; budget > 0 {
+		return cut(prefix+body, budget) + footer, true
+	}
+	return cut(prefix+body, limit), true
+}
+
+func (g *Gateway) notifyPreviewLimit() int {
+	limit := core.AdoptSummaryRunes
+	if g.config.Limits.TextChars > 0 && g.config.Limits.TextChars < limit {
+		limit = g.config.Limits.TextChars
+	}
+	return limit
+}
+
+// sendFullTextAttachment uploads the full untruncated markdown text as a
+// temporary private .md file into the topic room, removing the file afterwards.
+func (g *Gateway) sendFullTextAttachment(ctx context.Context, room core.Room, prefix, nativeID, deliveryPrefix, sessionID, fullText string) error {
+	if g.transport == nil {
+		return errors.New("transport unavailable")
+	}
+	dir := ""
+	if strings.TrimSpace(g.config.DataDir) != "" {
+		candidate := filepath.Join(g.config.DataDir, "exports")
+		if err := os.MkdirAll(candidate, 0700); err == nil {
+			dir = candidate
+		}
+	}
+	temp, err := os.CreateTemp(dir, prefix+"-*.md")
+	if err != nil {
+		return err
+	}
+	tmpPath := temp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err = temp.Chmod(0600); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if _, err = temp.WriteString(fullText); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err = temp.Close(); err != nil {
+		return err
+	}
+	fileName := prefix + "-" + core.ShortNative(nativeID) + ".md"
+	fileID, err := g.transport.File(core.WithDeliveryID(ctx, deliveryPrefix+":file"), room, tmpPath, fileName)
+	if err != nil {
+		return err
+	}
+	if fileID != "" && sessionID != "" {
+		_ = g.store.RecordOutput(fileID, room.Key, sessionID)
+	}
+	return nil
+}
 
 func notifyError(code, message string) *core.AdoptError {
 	return &core.AdoptError{Code: code, Message: message}
@@ -38,31 +110,51 @@ func notifyBody(title, summary, footer string) string {
 	return text
 }
 
-func (g *Gateway) notifyValidation(req core.NotifyRequest) (core.Project, *core.AdoptError) {
+func (g *Gateway) notifyValidation(req core.NotifyRequest) (core.Project, string, *core.AdoptError) {
 	if req.ID == "" || len(req.ID) > 64 {
-		return core.Project{}, notifyError(core.NotifyErrorInvalidRequest, "notify 请求缺少有效 ID")
+		return core.Project{}, "", notifyError(core.NotifyErrorInvalidRequest, "notify 请求缺少有效 ID")
 	}
 	if req.At > 0 && time.Since(time.UnixMilli(req.At)) > adoptRequestTTL {
-		return core.Project{}, notifyError(core.NotifyErrorInvalidRequest, "notify 请求已过期，请重新发起")
+		return core.Project{}, "", notifyError(core.NotifyErrorInvalidRequest, "notify 请求已过期，请重新发起")
 	}
 	if !core.ValidThreadRoot(req.Native) {
-		return core.Project{}, notifyError(core.NotifyErrorInvalidRequest, "本地会话 ID 无效")
+		return core.Project{}, "", notifyError(core.NotifyErrorInvalidRequest, "本地会话 ID 无效")
+	}
+	harness, ok := validRequestHarness(req.Harness)
+	if !ok {
+		return core.Project{}, "", notifyError(core.NotifyErrorInvalidRequest, "不支持的本地客户端类型")
 	}
 	if req.HolderPID < 0 || req.HolderStarted < 0 {
-		return core.Project{}, notifyError(core.NotifyErrorInvalidRequest, "本地终端进程信息无效")
+		return core.Project{}, "", notifyError(core.NotifyErrorInvalidRequest, "本地终端进程信息无效")
 	}
 	dm, ok := g.config.DM(req.User)
 	if !ok || !g.config.AdoptEnabled(req.User) {
-		return core.Project{}, notifyError(core.NotifyErrorNotConfigured, "该私聊未启用本地会话认领")
+		return core.Project{}, "", notifyError(core.NotifyErrorNotConfigured, "该私聊未启用本地会话认领")
 	}
 	project, ok := g.config.Project(dm.ProjectID)
 	if !ok || project.NativeConfig != "inherit" {
-		return core.Project{}, notifyError(core.NotifyErrorNotConfigured, "notify 要求项目的 nativeConfig 为 inherit")
+		return core.Project{}, "", notifyError(core.NotifyErrorNotConfigured, "notify 要求项目的 nativeConfig 为 inherit")
 	}
-	return project, nil
+	return project, harness, nil
 }
 
-func (g *Gateway) notifyWork(req core.NotifyRequest, expected string) (string, string, *core.AdoptError) {
+func (g *Gateway) notifyWork(req core.NotifyRequest, harness, expected string) (string, string, *core.AdoptError) {
+	if harness == "agy" {
+		if strings.TrimSpace(req.CWD) == "" {
+			return "", "", notifyError(core.NotifyErrorInvalidRequest, "agy 会话通知需要有效的工作目录")
+		}
+		work, err := workspace.PhysicalDirectory(req.CWD)
+		if err != nil {
+			return "", "", notifyError(core.NotifyErrorInvalidRequest, "本地会话工作目录不可用")
+		}
+		if expected != "" && !core.SamePath(work, expected) {
+			return "", "", notifyError(core.NotifyErrorInvalidRequest, "本地会话工作目录与认领记录不一致")
+		}
+		if !g.config.AdoptWorkAllowed(req.User, work) {
+			return "", "", notifyError(core.NotifyErrorInvalidRequest, "本地会话工作目录不在 adoptRoots 内")
+		}
+		return work, "", nil
+	}
 	_, configDir, _, err := workspace.InheritedConfig()
 	if err != nil {
 		return "", "", notifyError(core.NotifyErrorNotConfigured, "网关的继承 Claude 配置目录不可用")
@@ -116,15 +208,16 @@ func (g *Gateway) Notify(ctx context.Context, req core.NotifyRequest) core.Notif
 		return notifyFailure(core.NotifyErrorGatewayUnavailable, "网关正在关闭")
 	}
 	defer g.wg.Done()
-	if _, bad := g.notifyValidation(req); bad != nil {
+	_, harness, bad := g.notifyValidation(req)
+	if bad != nil {
 		return core.NotifyResult{OK: false, Error: bad}
 	}
 	title := strings.Join(strings.Fields(cleanAttachText(req.Title, core.AdoptTitleRunes)), " ")
-	summary := cleanAttachText(req.Summary, core.AdoptSummaryRunes)
-	if summary == "" {
-		summary = title
+	fullSummary := cleanAttachText(req.Summary, len(req.Summary)+1)
+	if fullSummary == "" {
+		fullSummary = title
 	}
-	if summary == "" {
+	if fullSummary == "" {
 		return notifyFailure(core.NotifyErrorInvalidRequest, "notify 需要摘要正文")
 	}
 	unlock, err := g.adoptLocks.lockContext(ctx, req.Native)
@@ -139,6 +232,9 @@ func (g *Gateway) Notify(ctx context.Context, req core.NotifyRequest) core.Notif
 	if found {
 		if record.User != req.User {
 			return notifyFailure(core.NotifyErrorInvalidRequest, "该原生会话属于其他私聊，不能在此通知")
+		}
+		if record.EffectiveHarness() != harness {
+			return notifyFailure(core.NotifyErrorInvalidRequest, "该原生会话已按不同客户端类型认领")
 		}
 		if record.State == store.AdoptedArchived {
 			// notify continues in the original topic: restore it in place
@@ -161,7 +257,7 @@ func (g *Gateway) Notify(ctx context.Context, req core.NotifyRequest) core.Notif
 			result.SessionName = chosenAdoptName(req.SessionName, record.SessionName, record.Native)
 			return result
 		}
-		if _, _, bad := g.notifyWork(req, record.Work); bad != nil {
+		if _, _, bad := g.notifyWork(req, harness, record.Work); bad != nil {
 			return core.NotifyResult{OK: false, Error: bad}
 		}
 		current, currentFound, currentErr := g.store.CurrentSession(record.Room)
@@ -183,7 +279,18 @@ func (g *Gateway) Notify(ctx context.Context, req core.NotifyRequest) core.Notif
 		}
 		name := chosenAdoptName(req.SessionName, record.SessionName, record.Native)
 		warnings := g.syncAdoptionName(ctx, &record, req.SessionName)
-		messageID, err := g.transport.Send(ctx, room, notifyBody(title, summary, adoptFooter(name, record.Native)), room.Thread, "")
+		footer := adoptFooter(name, record.Native)
+		prefix := ""
+		body := fullSummary
+		if title != "" && fullSummary != "" && fullSummary != title {
+			prefix = "**" + title + "**\n\n"
+		}
+		footerBlock := ""
+		if footer != "" {
+			footerBlock = "\n\n— " + footer
+		}
+		rendered, truncated := formatBoundedText(prefix, body, footerBlock, g.notifyPreviewLimit())
+		messageID, err := g.transport.Send(ctx, room, rendered, room.Thread, "")
 		if err != nil {
 			g.audit(room.Key, "notify_failed", core.Args{"native": req.Native, "uncertain": deliveryUncertain(err)})
 			return core.NotifyResult{
@@ -199,20 +306,31 @@ func (g *Gateway) Notify(ctx context.Context, req core.NotifyRequest) core.Notif
 				Error:         notifyError(core.NotifyErrorTransportFailure, "通知写入话题失败"),
 			}
 		}
+		if truncated {
+			fullDoc := fullSummary
+			if prefix != "" {
+				fullDoc = prefix + fullSummary
+			}
+			if attachErr := g.sendFullTextAttachment(ctx, room, "notify", record.Native, "notify:"+req.ID, record.Session, fullDoc); attachErr != nil {
+				warnings = append(warnings, "通知正文超过长度上限，已截断；完整正文附件上传失败。")
+			} else {
+				warnings = append(warnings, "通知正文超过长度上限，已截断并附完整正文文件。")
+			}
+		}
 		if sameSession {
-			warnings = append(warnings, g.registerNotifyHolder(ctx, record, room, req)...)
+			warnings = append(warnings, g.registerNotifyHolder(ctx, record, room, harness, req)...)
 		}
 		_ = g.store.TouchAdoptionByNative(req.Native, time.Now().UnixMilli())
-		g.audit(room.Key, "notify", core.Args{"native": req.Native, "message": messageID, "created": false})
-		return core.NotifyResult{OK: true, State: store.AdoptedOpen, ChatID: room.ChatID, RootMessageID: record.Root, ThreadID: record.Thread, MessageID: messageID, SessionName: name, TopicURL: topicAppLink(room.ChatID, record.Thread), Created: false, Warnings: warnings}
+		g.audit(room.Key, "notify", core.Args{"native": req.Native, "message": messageID, "created": false, "harness": harness, "truncated": truncated})
+		return core.NotifyResult{OK: true, State: store.AdoptedOpen, ChatID: room.ChatID, RootMessageID: record.Root, ThreadID: record.Thread, MessageID: messageID, SessionName: name, TopicURL: topicAppLink(room.ChatID, record.Thread), Created: false, Truncated: truncated, Warnings: warnings}
 	}
-	return g.notifyCreate(ctx, req, title, summary)
+	return g.notifyCreate(ctx, req, harness, title, fullSummary)
 }
 
 // registerNotifyHolder takes local ownership only when the gateway room is
 // idle. A busy room still receives the notification; the warning asks the owner
 // to /stop before a local terminal takes over.
-func (g *Gateway) registerNotifyHolder(ctx context.Context, record store.AdoptedTopic, room core.Room, req core.NotifyRequest) []string {
+func (g *Gateway) registerNotifyHolder(ctx context.Context, record store.AdoptedTopic, room core.Room, harness string, req core.NotifyRequest) []string {
 	if req.HolderPID <= 0 {
 		return nil
 	}
@@ -254,7 +372,8 @@ func (g *Gateway) registerNotifyHolder(ctx context.Context, record store.Adopted
 	if err = g.store.UpdateAdoptionHolder(req.Native, req.HolderPID, req.HolderStarted); err != nil {
 		return []string{"本地持有者写入失败，未登记本地转递"}
 	}
-	g.setAdoptEndpoint(room.Key, adoptEndpoint{Socket: req.MessagingSocket, Token: req.MessagingToken, ConfigPath: req.ConfigPath, Native: req.Native})
+	g.clearAdoptNotice(room.Key)
+	g.setAdoptEndpoint(room.Key, endpointFromNotify(harness, req))
 	return nil
 }
 
@@ -275,8 +394,8 @@ func (g *Gateway) releaseIdleAdoptedWorker(ctx context.Context, roomKey string) 
 	return true
 }
 
-func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, title, summary string) core.NotifyResult {
-	work, _, bad := g.notifyWork(req, "")
+func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, harness, title, fullSummary string) core.NotifyResult {
+	work, _, bad := g.notifyWork(req, harness, "")
 	if bad != nil {
 		return core.NotifyResult{OK: false, Error: bad}
 	}
@@ -289,9 +408,17 @@ func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, titl
 		}
 		return notifyFailure(core.NotifyErrorInvalidRequest, "认领意图写入失败")
 	}
-	g.recordAdoptLaunch(req.Native)
+	if harness != "agy" {
+		g.recordAdoptLaunch(req.Native)
+	}
 	if !created {
 		return existingNotifyResult(record)
+	}
+	if harness != "claude" {
+		if err = g.store.SetAdoptionHarness(req.Native, harness); err != nil {
+			_ = g.store.DeleteUnsentAdoption(req.Native)
+			return notifyFailure(core.NotifyErrorInvalidRequest, "认领意图写入失败")
+		}
 	}
 	if err = g.store.SetAdoptionIdentity(req.Native, name, title); err != nil {
 		_ = g.store.DeleteUnsentAdoption(req.Native)
@@ -302,7 +429,7 @@ func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, titl
 		_ = g.store.DeleteUnsentAdoption(req.Native)
 		return notifyFailure(core.NotifyErrorTransportFailure, "当前传输不支持认领卡片")
 	}
-	rootID, chatID, err := sender.SendUserCard(core.WithDeliveryID(ctx, "notify:"+req.ID+":root"), req.User, attachCard(name, title, work, req.Native))
+	rootID, chatID, err := sender.SendUserCard(core.WithDeliveryID(ctx, "notify:"+req.ID+":root"), req.User, attachCardForHarness(harness, name, title, work, req.Native))
 	recordEvidence := func() {
 		if rootID == "" || chatID == "" {
 			return
@@ -328,8 +455,12 @@ func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, titl
 	_ = g.store.SetAdoptionRootEvidence(req.Native, room.Key, rootID)
 	_, configDir, override, configErr := workspace.InheritedConfig()
 	if configErr != nil {
-		_ = g.store.MarkAdoptionUncertain(req.Native)
-		return core.NotifyResult{OK: false, State: store.AdoptedUncertain, ChatID: chatID, RootMessageID: rootID, SessionName: name, Error: notifyError(core.NotifyErrorNotConfigured, "继承 Claude 配置目录不可用")}
+		if harness == "agy" {
+			configDir, override = work, false
+		} else {
+			_ = g.store.MarkAdoptionUncertain(req.Native)
+			return core.NotifyResult{OK: false, State: store.AdoptedUncertain, ChatID: chatID, RootMessageID: rootID, SessionName: name, Error: notifyError(core.NotifyErrorNotConfigured, "继承 Claude 配置目录不可用")}
+		}
 	}
 	sessionID := core.NewID()
 	now := time.Now().UnixMilli()
@@ -337,7 +468,8 @@ func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, titl
 		_ = g.store.MarkAdoptionUncertain(req.Native)
 		return core.NotifyResult{OK: false, State: store.AdoptedUncertain, ChatID: chatID, RootMessageID: rootID, SessionName: name, Error: notifyError(core.NotifyErrorTransportFailure, "根卡片已发送，但会话记录写入失败")}
 	}
-	replyID, err := g.transport.Send(core.WithDeliveryID(ctx, "notify:"+req.ID+":thread"), room, summary, rootID, "")
+	summaryPreview, truncated := formatBoundedText("", fullSummary, "", g.notifyPreviewLimit())
+	replyID, err := g.transport.Send(core.WithDeliveryID(ctx, "notify:"+req.ID+":thread"), room, summaryPreview, rootID, "")
 	if err != nil {
 		_ = g.store.MarkAdoptionUncertain(req.Native)
 		return core.NotifyResult{OK: false, State: store.AdoptedUncertain, ChatID: chatID, RootMessageID: rootID, SessionName: name, Error: notifyError(core.NotifyErrorTransportFailure, "根卡片已发送，但话题回复失败")}
@@ -351,9 +483,16 @@ func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, titl
 		_ = g.store.MarkAdoptionUncertain(req.Native)
 		return core.NotifyResult{OK: false, State: store.AdoptedUncertain, ChatID: chatID, RootMessageID: rootID, ThreadID: message.ThreadID, SessionName: name, TopicURL: topicAppLink(chatID, message.ThreadID), Error: notifyError(core.NotifyErrorTransportFailure, "根卡片已发送且话题已建立，但状态写入失败")}
 	}
-	g.setAdoptEndpoint(room.Key, adoptEndpoint{Socket: req.MessagingSocket, Token: req.MessagingToken, ConfigPath: req.ConfigPath, Native: req.Native})
-	g.audit(room.Key, "notify", core.Args{"native": req.Native, "root": rootID, "thread": message.ThreadID, "message": replyID, "created": true})
-	return core.NotifyResult{OK: true, State: store.AdoptedOpen, ChatID: chatID, RootMessageID: rootID, ThreadID: message.ThreadID, MessageID: replyID, SessionName: name, TopicURL: topicAppLink(chatID, message.ThreadID), Created: true, Warnings: warnings}
+	if truncated {
+		if attachErr := g.sendFullTextAttachment(ctx, room, "notify", req.Native, "notify:"+req.ID, sessionID, fullSummary); attachErr != nil {
+			warnings = append(warnings, "通知正文超过长度上限，已截断；完整正文附件上传失败。")
+		} else {
+			warnings = append(warnings, "通知正文超过长度上限，已截断并附完整正文文件。")
+		}
+	}
+	g.setAdoptEndpoint(room.Key, endpointFromNotify(harness, req))
+	g.audit(room.Key, "notify", core.Args{"native": req.Native, "root": rootID, "thread": message.ThreadID, "message": replyID, "created": true, "harness": harness, "truncated": truncated})
+	return core.NotifyResult{OK: true, State: store.AdoptedOpen, ChatID: chatID, RootMessageID: rootID, ThreadID: message.ThreadID, MessageID: replyID, SessionName: name, TopicURL: topicAppLink(chatID, message.ThreadID), Created: true, Truncated: truncated, Warnings: warnings}
 }
 
 func (g *Gateway) TopicReply(ctx context.Context, req core.TopicReplyRequest) core.TopicReplyResult {
@@ -367,14 +506,9 @@ func (g *Gateway) TopicReply(ctx context.Context, req core.TopicReplyRequest) co
 	if !core.ValidThreadRoot(req.Native) {
 		return core.TopicReplyResult{Error: notifyError(core.NotifyErrorInvalidRequest, "--native 不是合法会话 ID")}
 	}
-	text := cleanAttachText(req.Text, len(req.Text)+1)
-	if text == "" {
+	fullText := cleanAttachText(req.Text, len(req.Text)+1)
+	if fullText == "" {
 		return core.TopicReplyResult{Error: notifyError(core.NotifyErrorInvalidRequest, "回复正文为空")}
-	}
-	truncated := false
-	if utf8.RuneCountInString(text) > g.config.Limits.TextChars {
-		text = cut(text, g.config.Limits.TextChars)
-		truncated = true
 	}
 	// Resolve the message first so a wrong --native reports the session that
 	// actually owns the message instead of claiming the topic is closed.
@@ -425,24 +559,7 @@ func (g *Gateway) TopicReply(ctx context.Context, req core.TopicReplyRequest) co
 		return core.TopicReplyResult{Error: notifyError(core.NotifyErrorInvalidRequest, "该消息没有成功转递给本机会话")}
 	}
 	replyFooter := "\n\n— " + adoptFooter(record.SessionName, record.Native)
-	answer := text
-	replyText := text
-	if budget := g.config.Limits.TextChars - utf8.RuneCountInString(replyFooter); budget > 0 {
-		// Keep the answer when the configured text budget is too small for a
-		// footer; a truncated reply is worse than a missing attribution.
-		answer = cut(text, budget)
-		replyText = answer + replyFooter
-	} else {
-		answer = cut(text, g.config.Limits.TextChars)
-		replyText = answer
-	}
-	if answer != text {
-		truncated = true
-	}
-	warnings := []string{}
-	if truncated {
-		warnings = append(warnings, "回复超过长度上限，已截断；完整正文未发送。")
-	}
+	replyText, truncated := formatBoundedText("", fullText, replyFooter, g.config.Limits.TextChars)
 	replyID, err := g.transport.Send(ctx, room, replyText, room.Thread, "")
 	if err != nil {
 		if deliveryUncertain(err) {
@@ -454,8 +571,16 @@ func (g *Gateway) TopicReply(ctx context.Context, req core.TopicReplyRequest) co
 	if _, err = g.store.MarkForwarded(room.Key, req.MessageID, "done"); err != nil {
 		return core.TopicReplyResult{Error: notifyError(core.NotifyErrorTransportFailure, "回复已发送，但状态写入失败")}
 	}
+	warnings := []string{}
+	if truncated {
+		if attachErr := g.sendFullTextAttachment(ctx, room, "reply", record.Native, "reply:"+req.ID, record.Session, fullText); attachErr != nil {
+			warnings = append(warnings, "回复超过长度上限，已截断；完整正文附件上传失败。")
+		} else {
+			warnings = append(warnings, "回复超过长度上限，已截断并附完整正文文件。")
+		}
+	}
 	_ = g.store.TouchAdoptionByNative(req.Native, time.Now().UnixMilli())
 	g.settleReceipts(room.Key, record.Session, origin(message), true)
-	g.audit(room.Key, "topic_reply", core.Args{"message": req.MessageID, "native": req.Native, "reply": replyID})
+	g.audit(room.Key, "topic_reply", core.Args{"message": req.MessageID, "native": req.Native, "reply": replyID, "truncated": truncated})
 	return core.TopicReplyResult{OK: true, MessageID: replyID, Truncated: truncated, Warnings: warnings}
 }

@@ -27,6 +27,7 @@ are hidden unless --all is given.
 type topicInfo struct {
 	Name        string `json:"name"`
 	Native      string `json:"native"`
+	Harness     string `json:"harness,omitempty"`
 	Thread      string `json:"thread"`
 	Root        string `json:"root"`
 	State       string `json:"state"`
@@ -76,6 +77,7 @@ func runTopics(c core.Config, o Options, out io.Writer) error {
 		topics = append(topics, topicInfo{
 			Name:        name,
 			Native:      record.Native,
+			Harness:     record.EffectiveHarness(),
 			Thread:      record.Thread,
 			Root:        record.Root,
 			State:       record.State,

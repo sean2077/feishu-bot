@@ -11,13 +11,18 @@ import (
 	"github.com/sean2077/feishu-bot/internal/store"
 )
 
-// adoptEndpoint is the live native CC inbox registered by the local terminal.
+// adoptEndpoint is the live local relay endpoint registered by the local
+// terminal (Claude Code native inbox or Antigravity language-server relay).
 // It is kept in memory and, when complete, persisted as a per-native 0600 file
 // so a gateway restart can restore relay while the same holder is alive.
 // Tokens never enter SQLite, logs or audit rows.
 type adoptEndpoint struct {
+	Harness       string
 	Socket        string
 	Token         string
+	AgyLSAddress  string
+	AgyCSRFToken  string
+	AgyBin        string
 	ConfigPath    string
 	Native        string
 	HolderPID     int
@@ -27,13 +32,41 @@ type adoptEndpoint struct {
 	Restored bool
 }
 
+func (e adoptEndpoint) effectiveHarness() string {
+	if strings.EqualFold(strings.TrimSpace(e.Harness), "agy") {
+		return "agy"
+	}
+	return "claude"
+}
+
+func (e adoptEndpoint) hasTarget() bool {
+	if e.effectiveHarness() == "agy" {
+		return strings.TrimSpace(e.AgyLSAddress) != ""
+	}
+	return strings.TrimSpace(e.Socket) != ""
+}
+
+func (e adoptEndpoint) persistable() bool {
+	if !core.ValidThreadRoot(e.Native) {
+		return false
+	}
+	if e.effectiveHarness() == "agy" {
+		return strings.TrimSpace(e.AgyLSAddress) != "" && strings.TrimSpace(e.AgyCSRFToken) != ""
+	}
+	return strings.TrimSpace(e.Socket) != "" && strings.TrimSpace(e.Token) != ""
+}
+
 func (g *Gateway) setAdoptEndpoint(room string, endpoint adoptEndpoint) {
 	if room == "" {
 		return
 	}
+	endpoint.Harness = endpoint.effectiveHarness()
 	endpoint.Socket = strings.TrimSpace(endpoint.Socket)
+	endpoint.AgyLSAddress = strings.TrimSpace(endpoint.AgyLSAddress)
+	endpoint.AgyCSRFToken = strings.TrimSpace(endpoint.AgyCSRFToken)
+	endpoint.AgyBin = strings.TrimSpace(endpoint.AgyBin)
 	endpoint.Restored = false
-	if endpoint.Socket == "" {
+	if !endpoint.hasTarget() {
 		g.removeAdoptEndpoint(room)
 		return
 	}
@@ -47,7 +80,7 @@ func (g *Gateway) setAdoptEndpoint(room string, endpoint adoptEndpoint) {
 	if hadPrevious && previous.Native != "" && previous.Native != endpoint.Native {
 		g.removeAdoptEndpointFile(previous.Native)
 	}
-	if strings.TrimSpace(endpoint.Token) == "" || !core.ValidThreadRoot(endpoint.Native) {
+	if !endpoint.persistable() {
 		g.removeAdoptEndpointFile(endpoint.Native)
 		return
 	}
@@ -133,7 +166,7 @@ func (g *Gateway) relayTopicMessage(ctx context.Context, room core.Room, m core.
 		return false, nil
 	}
 	endpoint, ok := g.endpointFor(room.Key)
-	if !ok || endpoint.Native != record.Native {
+	if !ok || endpoint.Native != record.Native || endpoint.effectiveHarness() != record.EffectiveHarness() {
 		return false, nil
 	}
 	inserted, err := g.store.InsertForwarded(room.Key, m)
@@ -144,8 +177,14 @@ func (g *Gateway) relayTopicMessage(ctx context.Context, room core.Room, m core.
 	if !inserted {
 		return true, nil
 	}
+	harness := record.EffectiveHarness()
 	text := g.relayWrapper(m, endpoint)
-	outcome, err := g.adoptSender(ctx, endpoint.Socket, endpoint.Token, text)
+	var outcome native.InboxOutcome
+	if harness == "agy" {
+		outcome, err = g.agySender(ctx, endpoint.AgyBin, endpoint.AgyLSAddress, endpoint.AgyCSRFToken, record.Native, text)
+	} else {
+		outcome, err = g.adoptSender(ctx, endpoint.Socket, endpoint.Token, text)
+	}
 	switch outcome {
 	case native.InboxSubmitted:
 		// A complete frame was submitted; delivery to the model is not
@@ -154,7 +193,7 @@ func (g *Gateway) relayTopicMessage(ctx context.Context, room core.Room, m core.
 		// The frame may have reached the terminal. Never replay it through the
 		// ordinary queue; leave it as evidence and let the owner re-send.
 		_, _ = g.store.MarkForwarded(room.Key, m.ID, "uncertain")
-		g.audit(room.Key, "topic_forward_uncertain", core.Args{"message": m.ID, "native": record.Native})
+		g.audit(room.Key, "topic_forward_uncertain", core.Args{"message": m.ID, "native": record.Native, "harness": harness})
 		g.notifyAdoptOnce("relay-uncertain:"+room.Key, room, "转递结果未确认；消息不会自动重放，请检查本地终端或重新发送。", &m)
 		return true, nil
 	default:
@@ -165,12 +204,20 @@ func (g *Gateway) relayTopicMessage(ctx context.Context, room core.Room, m core.
 			g.removeAdoptEndpointIfCurrent(room.Key, endpoint)
 		}
 		_, _ = g.store.MarkForwarded(room.Key, m.ID, "cancelled")
-		g.audit(room.Key, "topic_forward_failed", core.Args{"count": 1, "reason": "inbox_submission", "message": m.ID})
+		g.audit(room.Key, "topic_forward_failed", core.Args{"count": 1, "reason": "inbox_submission", "message": m.ID, "harness": harness})
+		if harness == "agy" {
+			notice := "转递给本地 Antigravity (agy) 会话失败；请检查本机终端状态或重新执行 feishu-bot notify 恢复连接，或发送 /new 开启新会话。"
+			if !g.holderAlive(record) {
+				notice = agyOfflineNotice
+			}
+			g.notifyAdoptOnce("relay-failed:"+room.Key, room, notice, &m)
+			return true, nil
+		}
 		g.notifyAdoptOnce("relay-failed:"+room.Key, room, "转递失败，消息已按终端存活排队；终端退出后自动继续。", &m)
 		return false, nil
 	}
 	g.acceptReceipt(room, record.Session, m)
-	g.audit(room.Key, "topic_forwarded", core.Args{"message": m.ID, "native": record.Native})
+	g.audit(room.Key, "topic_forwarded", core.Args{"message": m.ID, "native": record.Native, "harness": harness})
 	g.notifyAdoptOnce("relay:"+room.Key, room, "已提交给本机会话；回复会出现在本话题。", &m)
 	return true, nil
 }
@@ -186,14 +233,14 @@ func (g *Gateway) relayWrapper(m core.Message, endpoint adoptEndpoint) string {
 	if len(m.Resources) > 0 {
 		builder.WriteString("[这条消息包含附件；本期转递未携带附件]\n")
 	}
-	builder.WriteString("回复方式: ")
+	builder.WriteString("回复: 正常直接回答即可（Stop hook 自动回传飞书）；如需手动覆写，可执行 `")
 	builder.WriteString(g.replyCommand())
 	builder.WriteString(" topic reply --message-id ")
 	builder.WriteString(m.ID)
 	if flag := replyConfigFlag(endpoint.ConfigPath); flag != "" {
 		builder.WriteString(flag)
 	}
-	builder.WriteString(" --text-file -\n")
+	builder.WriteString(" --text-file -`（或 `--from-transcript`）\n")
 	return builder.String()
 }
 

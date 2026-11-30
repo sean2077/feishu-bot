@@ -21,6 +21,8 @@ const (
 	adoptedHolderNoRelayNotice = "本地终端仍在使用该会话，但尚未登记转递，这条消息已排队，网关不会另起会话。在终端里执行一次 feishu-bot notify 即可恢复转递；终端退出后排队消息会自动继续。"
 	adoptedPendingNotice       = "该话题对应的本地会话认领尚未完成，暂不能启动模型。认领完成后请在本话题重新发送这条消息；不要重复发起认领。"
 	adoptedUncertainNotice     = "该话题对应的本地会话认领结果未确认，暂不能启动模型。请按根消息 %s 核查后再处理；不会自动重发。"
+	agyOfflineNotice           = "该话题绑定的是 Antigravity (agy) 本地会话，当前仅支持终端在线中继；本地终端已退出，网关无法自动续跑，请在本机重新打开会话后执行 feishu-bot notify 恢复连接，或发送 /new 开启新会话。"
+	agyNoRelayNotice           = "本地 Antigravity (agy) 终端仍在线，但尚未登记中继连接；请在终端执行一次 feishu-bot notify 恢复连接，或发送 /new 开启新会话。"
 )
 
 // adoptedRecord resolves the durable adoption behind one inbound DM topic
@@ -193,8 +195,8 @@ func (g *Gateway) holderFor(room core.Room, sessionID string) (store.AdoptedTopi
 		// gateway restart dropped it) gets one cached rediscovery so forwarding
 		// can resume without the owner re-running notify.
 		if _, ok := g.endpointFor(room.Key); !ok {
-			if holder, found := g.discoverAdoptedHolder(record); found && holder.relay() && holder.PID == record.HolderPID {
-				g.setAdoptEndpoint(room.Key, adoptEndpoint{Socket: holder.Socket, Token: holder.Token, Native: record.Native})
+			if holder, found := g.discoverAdoptedHolder(record); found && holder.relay() && holder.PID == record.HolderPID && (record.HolderStarted == 0 || holder.Started == 0 || holder.Started == record.HolderStarted) {
+				g.setAdoptEndpoint(room.Key, holder.endpoint(record.Native))
 			}
 		}
 		return record, true
@@ -228,8 +230,41 @@ func (g *Gateway) adoptionHold(room core.Room) bool {
 	if err != nil || !found {
 		return false
 	}
+	record, recFound, recErr := g.store.AdoptedTopicByRoom(room.Key)
+	if recErr == nil && recFound && record.State == store.AdoptedOpen && record.Session == current.ID && record.EffectiveHarness() == "agy" {
+		// An agy adoption is live-relay-only: never launch a Claude Code
+		// gateway worker for it, even after the terminal exits.
+		_, held := g.holderFor(room, current.ID)
+		if !held {
+			g.notifyAdoptOnce("agy-offline:"+room.Key, room, agyOfflineNotice, nil)
+		}
+		return true
+	}
 	_, held := g.holderFor(room, current.ID)
 	return held
+}
+
+// handleAgyUnrelayed intercepts non-relayed messages on an open agy topic
+// whose active session is still the adopted agy session. It prevents queueing
+// or launching a Claude Code worker and reports the offline/no-relay status.
+func (g *Gateway) handleAgyUnrelayed(room core.Room, m core.Message) bool {
+	record, found, err := g.store.AdoptedTopicByRoom(room.Key)
+	if err != nil || !found || record.State != store.AdoptedOpen || record.EffectiveHarness() != "agy" {
+		return false
+	}
+	current, found, err := g.store.CurrentSession(room.Key)
+	if err != nil || !found || current.ID != record.Session {
+		return false
+	}
+	_, _ = g.store.Insert(room.Key, m, "done")
+	if _, held := g.holderFor(room, record.Session); held {
+		g.audit(room.Key, "agy_topic_no_relay", core.Args{"native": record.Native, "message": m.ID})
+		g.notifyAdoptOnce("holder:"+room.Key, room, agyNoRelayNotice, &m)
+		return true
+	}
+	g.audit(room.Key, "agy_topic_offline", core.Args{"native": record.Native, "message": m.ID})
+	g.notifyAdoptOnce("agy-offline:"+room.Key, room, agyOfflineNotice, &m)
+	return true
 }
 
 // adoptedRoomBusy reports why a re-attach must not hand the native session to
@@ -288,7 +323,8 @@ func (g *Gateway) clearAdoptNotice(roomKey string) {
 	g.mu.Lock()
 	for key := range g.adoptNotice {
 		if key == "holder:"+roomKey || key == "state:"+roomKey || key == "failure:"+roomKey ||
-			key == "relay:"+roomKey || key == "relay-failed:"+roomKey || key == "forward-failed:"+roomKey {
+			key == "relay:"+roomKey || key == "relay-failed:"+roomKey || key == "forward-failed:"+roomKey ||
+			key == "agy-offline:"+roomKey {
 			delete(g.adoptNotice, key)
 		}
 	}
@@ -516,7 +552,7 @@ func (g *Gateway) adoptedNativeModel(r core.Room, sessionID, profile string) boo
 		return false
 	}
 	record, found, err := g.store.AdoptedTopicByRoom(r.Key)
-	if err != nil || !found || record.State != store.AdoptedOpen || record.Session != sessionID {
+	if err != nil || !found || record.State != store.AdoptedOpen || record.Session != sessionID || record.EffectiveHarness() == "agy" {
 		return false
 	}
 	project, ok := g.config.Project(r.ProjectID)

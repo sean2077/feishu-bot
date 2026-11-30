@@ -53,6 +53,20 @@ func printNotifyResult(out io.Writer, o Options, result core.NotifyResult) {
 		}
 		return
 	}
+	if o.Quiet {
+		if result.OK {
+			_, _ = fmt.Fprintf(out, "ok thread=%s msg=%s\n", result.ThreadID, result.MessageID)
+		} else {
+			code := valueOr(result.State, "error")
+			msg := ""
+			if result.Error != nil {
+				code = result.Error.Code
+				msg = result.Error.Message
+			}
+			_, _ = fmt.Fprintf(out, "err code=%s %s\n", code, msg)
+		}
+		return
+	}
 	if result.OK {
 		_, _ = fmt.Fprintf(out, "Notification delivered.\nChat: %s\nRoot: %s\nThread: %s\nMessage: %s\nCreated: %t\n", result.ChatID, result.RootMessageID, result.ThreadID, result.MessageID, result.Created)
 		if result.SessionName != "" {
@@ -109,76 +123,157 @@ func readTopicText(path string) (string, error) {
 }
 
 func runNotify(ctx context.Context, c core.Config, o Options, out io.Writer) error {
+	if o.DeleteSummaryFile && o.AttachSummaryFile != "" && o.AttachSummaryFile != "-" {
+		defer func() { _ = os.Remove(o.AttachSummaryFile) }()
+	}
 	user, err := attachTarget(c, o)
 	if err != nil {
 		result := notifyErrorResult(core.NotifyErrorNotConfigured, err.Error())
 		printNotifyResult(out, o, result)
 		return &exitCodeError{code: 3}
 	}
-	nativeID := o.AttachNative
+	harness := resolveHarness(o.Harness, o.AttachNative)
+	nativeID := strings.TrimSpace(o.AttachNative)
 	if nativeID == "" {
-		nativeID = strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
+		if harness == "agy" {
+			nativeID = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+		} else {
+			nativeID = strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
+		}
 	}
 	if nativeID == "" {
-		result := notifyErrorResult(core.NotifyErrorInvalidRequest, "not running inside Claude Code; pass --native")
+		msg := "not running inside Claude Code; pass --native"
+		if harness == "agy" {
+			msg = "not running inside Antigravity (agy); pass --native"
+		}
+		result := notifyErrorResult(core.NotifyErrorInvalidRequest, msg)
 		printNotifyResult(out, o, result)
 		return &exitCodeError{code: 5}
 	}
-	holderPID := o.AttachHolderPID
-	if !o.AttachHolderSet {
-		raw := strings.TrimSpace(os.Getenv("CLAUDE_PID"))
-		if raw == "" {
-			result := notifyErrorResult(core.NotifyErrorInvalidRequest, "not running inside Claude Code; pass --holder-pid")
+	if !core.ValidThreadRoot(nativeID) {
+		result := notifyErrorResult(core.NotifyErrorInvalidRequest, "--native is not a valid session ID")
+		printNotifyResult(out, o, result)
+		return &exitCodeError{code: 5}
+	}
+
+	if o.ArmNextStop {
+		return armNextStopNotify(c, o, user, harness, nativeID, out)
+	}
+
+	var (
+		holderPID       int
+		holderStarted   int64
+		cwd             string
+		name            string
+		configDir       string
+		transcriptPath  = strings.TrimSpace(o.TranscriptPath)
+		messagingSocket string
+		messagingToken  string
+		agyLSAddress    string
+		agyCSRFToken    string
+		agyBin          string
+	)
+	if harness == "agy" {
+		info, infoErr := resolveAgySessionInfo(nativeID, o)
+		if infoErr != nil {
+			result := notifyErrorResult(core.NotifyErrorInvalidRequest, infoErr.Error())
 			printNotifyResult(out, o, result)
 			return &exitCodeError{code: 5}
 		}
-		holderPID, err = parseNonNegativePID(raw)
+		holderPID, holderStarted = info.HolderPID, info.HolderStarted
+		if err = gatewayRunning(c.DataDir); err != nil {
+			result := notifyErrorResult(core.NotifyErrorGatewayUnavailable, err.Error())
+			printNotifyResult(out, o, result)
+			return &exitCodeError{code: 4}
+		}
+		if info.CWD == "" {
+			result := notifyErrorResult(core.NotifyErrorInvalidRequest, "agy notify requires a working directory; pass --cwd")
+			printNotifyResult(out, o, result)
+			return &exitCodeError{code: 5}
+		}
+		cwd, err = workspace.PhysicalDirectory(info.CWD)
 		if err != nil {
-			result := notifyErrorResult(core.NotifyErrorInvalidRequest, err.Error())
+			result := notifyErrorResult(core.NotifyErrorInvalidRequest, "local session working directory is not available")
 			printNotifyResult(out, o, result)
 			return &exitCodeError{code: 5}
 		}
-	}
-	holderStarted := int64(0)
-	if holderPID > 0 {
-		if started, ok := process.StartTime(holderPID); ok {
-			holderStarted = started
+		if !c.AdoptWorkAllowed(user, cwd) {
+			result := notifyErrorResult(core.NotifyErrorInvalidRequest, "local session working directory is outside the configured adoptRoots")
+			printNotifyResult(out, o, result)
+			return &exitCodeError{code: 5}
 		}
+		name = info.SessionName
+		if transcriptPath == "" {
+			transcriptPath = info.TranscriptPath
+		}
+		agyLSAddress, agyCSRFToken, agyBin = info.LSAddress, info.CSRFToken, info.AgyBin
+	} else {
+		holderPID = o.AttachHolderPID
+		if !o.AttachHolderSet {
+			raw := strings.TrimSpace(os.Getenv("CLAUDE_PID"))
+			if raw == "" {
+				result := notifyErrorResult(core.NotifyErrorInvalidRequest, "not running inside Claude Code; pass --holder-pid")
+				printNotifyResult(out, o, result)
+				return &exitCodeError{code: 5}
+			}
+			holderPID, err = parseNonNegativePID(raw)
+			if err != nil {
+				result := notifyErrorResult(core.NotifyErrorInvalidRequest, err.Error())
+				printNotifyResult(out, o, result)
+				return &exitCodeError{code: 5}
+			}
+		}
+		if holderPID > 0 {
+			if started, ok := process.StartTime(holderPID); ok {
+				holderStarted = started
+			}
+		}
+		if err = gatewayRunning(c.DataDir); err != nil {
+			result := notifyErrorResult(core.NotifyErrorGatewayUnavailable, err.Error())
+			printNotifyResult(out, o, result)
+			return &exitCodeError{code: 4}
+		}
+		_, configDir, _, err = workspace.InheritedConfig()
+		if err != nil {
+			result := notifyErrorResult(core.NotifyErrorNotConfigured, err.Error())
+			printNotifyResult(out, o, result)
+			return &exitCodeError{code: 3}
+		}
+		transcript, locErr := native.LocateTranscript(configDir, nativeID)
+		if locErr != nil {
+			result := notifyErrorResult(core.NotifyErrorInvalidRequest, locErr.Error())
+			printNotifyResult(out, o, result)
+			return &exitCodeError{code: 5}
+		}
+		cwd, err = workspace.PhysicalDirectory(transcript.CWD)
+		if err != nil {
+			result := notifyErrorResult(core.NotifyErrorInvalidRequest, "local session working directory is not available")
+			printNotifyResult(out, o, result)
+			return &exitCodeError{code: 5}
+		}
+		if !native.SameProjectDir(native.EncodeProjectDir(cwd), filepath.Base(filepath.Dir(transcript.Path))) {
+			result := notifyErrorResult(core.NotifyErrorInvalidRequest, "local session physical working directory does not match its transcript project directory")
+			printNotifyResult(out, o, result)
+			return &exitCodeError{code: 5}
+		}
+		if !c.AdoptWorkAllowed(user, cwd) {
+			result := notifyErrorResult(core.NotifyErrorInvalidRequest, "local session working directory is outside the configured adoptRoots")
+			printNotifyResult(out, o, result)
+			return &exitCodeError{code: 5}
+		}
+		if transcriptPath == "" {
+			transcriptPath = transcript.Path
+		}
+		name = adoptSessionName(o.AttachName, configDir, holderPID, nativeID)
+		messagingSocket, messagingToken = resolveClaudeInboxCredentials(nativeID, holderPID, holderStarted)
 	}
-	if err = gatewayRunning(c.DataDir); err != nil {
-		result := notifyErrorResult(core.NotifyErrorGatewayUnavailable, err.Error())
-		printNotifyResult(out, o, result)
-		return &exitCodeError{code: 4}
+
+	var summary string
+	if o.FromTranscript {
+		summary, err = readTranscriptText(harness, configDir, nativeID, transcriptPath)
+	} else {
+		summary, err = readAttachSummary(o.AttachSummaryFile)
 	}
-	_, configDir, _, err := workspace.InheritedConfig()
-	if err != nil {
-		result := notifyErrorResult(core.NotifyErrorNotConfigured, err.Error())
-		printNotifyResult(out, o, result)
-		return &exitCodeError{code: 3}
-	}
-	transcript, err := native.LocateTranscript(configDir, nativeID)
-	if err != nil {
-		result := notifyErrorResult(core.NotifyErrorInvalidRequest, err.Error())
-		printNotifyResult(out, o, result)
-		return &exitCodeError{code: 5}
-	}
-	cwd, err := workspace.PhysicalDirectory(transcript.CWD)
-	if err != nil {
-		result := notifyErrorResult(core.NotifyErrorInvalidRequest, "local session working directory is not available")
-		printNotifyResult(out, o, result)
-		return &exitCodeError{code: 5}
-	}
-	if !native.SameProjectDir(native.EncodeProjectDir(cwd), filepath.Base(filepath.Dir(transcript.Path))) {
-		result := notifyErrorResult(core.NotifyErrorInvalidRequest, "local session physical working directory does not match its transcript project directory")
-		printNotifyResult(out, o, result)
-		return &exitCodeError{code: 5}
-	}
-	if !c.AdoptWorkAllowed(user, cwd) {
-		result := notifyErrorResult(core.NotifyErrorInvalidRequest, "local session working directory is outside the configured adoptRoots")
-		printNotifyResult(out, o, result)
-		return &exitCodeError{code: 5}
-	}
-	summary, err := readAttachSummary(o.AttachSummaryFile)
 	if err != nil {
 		result := notifyErrorResult(core.NotifyErrorInvalidRequest, err.Error())
 		printNotifyResult(out, o, result)
@@ -190,22 +285,27 @@ func runNotify(ctx context.Context, c core.Config, o Options, out io.Writer) err
 		printNotifyResult(out, o, result)
 		return &exitCodeError{code: 5}
 	}
-	name := adoptSessionName(o.AttachName, configDir, holderPID, nativeID)
+	// Pass the full bounded summary so the gateway can send a preview and attach
+	// the complete markdown text as a file when it exceeds the message limit.
 	req := core.NotifyRequest{
 		Kind:            core.ControlKindNotify,
 		ID:              core.NewID(),
 		At:              time.Now().UnixMilli(),
 		User:            user,
 		Native:          nativeID,
+		Harness:         harness,
 		CWD:             cwd,
 		HolderPID:       holderPID,
 		HolderStarted:   holderStarted,
 		Title:           title,
 		SessionName:     name,
-		Summary:         clipRunes(summary, core.AdoptSummaryRunes),
+		Summary:         summary,
 		ConfigPath:      o.ConfigPath,
-		MessagingSocket: strings.TrimSpace(os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET")),
-		MessagingToken:  os.Getenv("CLAUDE_CODE_MESSAGING_TOKEN"),
+		MessagingSocket: messagingSocket,
+		MessagingToken:  messagingToken,
+		AgyLSAddress:    agyLSAddress,
+		AgyCSRFToken:    agyCSRFToken,
+		AgyBin:          agyBin,
 	}
 	if _, err = writeControlRequest(c.DataDir, req.ID, req); err != nil {
 		result := notifyErrorResult(core.NotifyErrorInvalidRequest, err.Error())
@@ -234,13 +334,96 @@ func runNotify(ctx context.Context, c core.Config, o Options, out io.Writer) err
 	return &exitCodeError{code: notifyResultExit(result)}
 }
 
+func armNextStopNotify(c core.Config, o Options, user, harness, nativeID string, out io.Writer) error {
+	pending := relayPendingNotify{
+		Native:         nativeID,
+		Harness:        harness,
+		Title:          strings.Join(strings.Fields(o.AttachTitle), " "),
+		Name:           strings.Join(strings.Fields(o.AttachName), " "),
+		User:           user,
+		CWD:            strings.TrimSpace(o.AttachCWD),
+		TranscriptPath: strings.TrimSpace(o.TranscriptPath),
+		ConfigPath:     o.ConfigPath,
+		ArmedAt:        time.Now().UnixMilli(),
+	}
+	if harness == "agy" {
+		if info, err := resolveAgySessionInfo(nativeID, o); err == nil {
+			if pending.CWD == "" {
+				pending.CWD = info.CWD
+			}
+			if pending.Name == "" {
+				pending.Name = info.SessionName
+			}
+			if pending.TranscriptPath == "" {
+				pending.TranscriptPath = info.TranscriptPath
+			}
+			pending.HolderPID = info.HolderPID
+		}
+	} else {
+		if o.AttachHolderSet {
+			pending.HolderPID = o.AttachHolderPID
+		} else if raw := strings.TrimSpace(os.Getenv("CLAUDE_PID")); raw != "" {
+			if pid, err := parseNonNegativePID(raw); err == nil {
+				pending.HolderPID = pid
+			}
+		}
+		if pending.TranscriptPath == "" || pending.CWD == "" {
+			if _, configDir, _, err := workspace.InheritedConfig(); err == nil {
+				if tr, err := native.LocateTranscript(configDir, nativeID); err == nil {
+					if pending.TranscriptPath == "" {
+						pending.TranscriptPath = tr.Path
+					}
+					if pending.CWD == "" {
+						pending.CWD = tr.CWD
+					}
+				}
+			}
+		}
+	}
+	if pending.CWD != "" {
+		if physical, err := workspace.PhysicalDirectory(pending.CWD); err == nil {
+			if !c.AdoptWorkAllowed(user, physical) {
+				result := notifyErrorResult(core.NotifyErrorInvalidRequest, "local session working directory is outside the configured adoptRoots")
+				printNotifyResult(out, o, result)
+				return &exitCodeError{code: 5}
+			}
+			pending.CWD = physical
+		}
+	}
+	if err := writePendingJSON(c.DataDir, pendingNotifyPath(c.DataDir, nativeID), pending); err != nil {
+		result := notifyErrorResult(core.NotifyErrorInvalidRequest, "cannot write pending stop notification")
+		printNotifyResult(out, o, result)
+		return &exitCodeError{code: 5}
+	}
+	switch {
+	case o.JSON:
+		data, _ := json.MarshalIndent(map[string]any{
+			"ok":      true,
+			"armed":   true,
+			"native":  nativeID,
+			"harness": harness,
+		}, "", "  ")
+		_, _ = fmt.Fprintln(out, string(data))
+	case o.Quiet:
+		_, _ = fmt.Fprintf(out, "armed native=%s\n", core.ShortNative(nativeID))
+	default:
+		_, _ = fmt.Fprintf(out, "Armed next-stop notification for session %s (%s).\n", core.ShortNative(nativeID), harness)
+	}
+	return &exitCodeError{code: 0}
+}
+
 func topicReplyNative(o Options) (string, error) {
+	harness := resolveHarness(o.Harness, o.AttachNative)
 	nativeID := strings.TrimSpace(o.AttachNative)
 	if nativeID == "" {
-		nativeID = strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
+		if harness == "agy" {
+			nativeID = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+		} else {
+			nativeID = strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
+		}
 	}
 	if nativeID == "" {
-		return "", errors.New("topic reply 需要 --native 或 CLAUDE_CODE_SESSION_ID")
+		return "", errors.New("topic reply 需要 --native、CLAUDE_CODE_SESSION_ID 或 ANTIGRAVITY_CONVERSATION_ID")
 	}
 	if !core.ValidThreadRoot(nativeID) {
 		return "", errors.New("--native 不是合法会话 ID")
@@ -249,11 +432,16 @@ func topicReplyNative(o Options) (string, error) {
 }
 
 func runTopicReply(ctx context.Context, c core.Config, o Options, out io.Writer) error {
+	if o.DeleteTextFile && o.TopicTextFile != "" && o.TopicTextFile != "-" {
+		defer func() { _ = os.Remove(o.TopicTextFile) }()
+	}
 	fail := func(code int, message string) error {
 		result := core.TopicReplyResult{Error: &core.AdoptError{Code: messageCode(code), Message: message}}
 		if o.JSON {
 			data, _ := json.MarshalIndent(result, "", "  ")
 			_, _ = fmt.Fprintln(out, string(data))
+		} else if o.Quiet {
+			_, _ = fmt.Fprintf(out, "err code=%s %s\n", messageCode(code), message)
 		} else {
 			_, _ = fmt.Fprintf(out, "Reply not confirmed: %s\n", message)
 		}
@@ -262,11 +450,17 @@ func runTopicReply(ctx context.Context, c core.Config, o Options, out io.Writer)
 	if o.TopicMessageID == "" {
 		return fail(5, "topic reply 需要 --message-id")
 	}
+	harness := resolveHarness(o.Harness, o.AttachNative)
 	nativeID, err := topicReplyNative(o)
 	if err != nil {
 		return fail(5, err.Error())
 	}
-	text, err := readTopicText(o.TopicTextFile)
+	var text string
+	if o.FromTranscript {
+		text, err = readTranscriptText(harness, "", nativeID, o.TranscriptPath)
+	} else {
+		text, err = readTopicText(o.TopicTextFile)
+	}
 	if err != nil {
 		return fail(5, err.Error())
 	}
@@ -281,6 +475,7 @@ func runTopicReply(ctx context.Context, c core.Config, o Options, out io.Writer)
 		ID:         core.NewID(),
 		At:         time.Now().UnixMilli(),
 		Native:     nativeID,
+		Harness:    harness,
 		MessageID:  o.TopicMessageID,
 		Text:       text,
 		ConfigPath: o.ConfigPath,
@@ -296,9 +491,19 @@ func runTopicReply(ctx context.Context, c core.Config, o Options, out io.Writer)
 	if err != nil || !confirmed {
 		return fail(6, "reply result unconfirmed; check the topic and do not resend")
 	}
+	if result.OK {
+		// Prevent a subsequent Stop hook from duplicating this manual reply.
+		clearPendingReplyIfMatches(c.DataDir, nativeID, o.TopicMessageID)
+	}
 	if o.JSON {
 		data, _ := json.MarshalIndent(result, "", "  ")
 		_, _ = fmt.Fprintln(out, string(data))
+	} else if o.Quiet {
+		if result.OK {
+			_, _ = fmt.Fprintf(out, "ok msg=%s\n", result.MessageID)
+		} else if result.Error != nil {
+			_, _ = fmt.Fprintf(out, "err code=%s %s\n", result.Error.Code, result.Error.Message)
+		}
 	} else if result.OK {
 		_, _ = fmt.Fprintf(out, "Reply delivered: %s\n", result.MessageID)
 		for _, warning := range result.Warnings {
@@ -343,35 +548,33 @@ func messageCode(code int) string {
 const notifyHelp = `Send a task-result summary to the owner's adopted Feishu DM topic.
 
 Usage:
-  feishu-bot notify --config PATH --summary-file PATH|-
-                    [--title TEXT] [--native ID] [--holder-pid PID]
-                    [--user OPEN_ID] [--name NAME] [--json]
+  feishu-bot notify [--config PATH]
+                    (--summary-file PATH|- | --from-transcript | --arm-next-stop)
+                    [--title TEXT] [--native ID] [--holder-pid PID] [--user OPEN_ID]
+                    [--harness claude|agy] [--cwd PATH] [--transcript-path PATH]
+                    [--name NAME] [--quiet|-q] [--json]
 
 The first call creates the topic; later calls append one reply to the same
-topic. Defaults come from $CLAUDE_CODE_SESSION_ID and $CLAUDE_PID; the working
-directory comes from the local transcript. The session display name is read
-from $CLAUDE_CONFIG_DIR/sessions/<holder-pid>.json only when its sessionId
-matches the native ID; --name overrides it. Exit codes: 0 ok, 2 pending or
-uncertain (do not resend), 3 not configured, 4 gateway unavailable, 5 invalid
-request, 6 transport failure. Only 3 and 4 are safe for a legacy DM fallback.
-
-The optional CLAUDE_CODE_MESSAGING_SOCKET/TOKEN environment registers the live
-native inbox for interactive topic relay while this terminal remains open.
+topic. --arm-next-stop records a one-shot pending notification and exits 0 so
+the Stop hook automatically delivers the final assistant answer with zero
+double-generation. --from-transcript reads the latest assistant text directly
+from the local transcript. --config defaults to $FEISHU_BOT_CONFIG, then
+~/.feishu-bot/config.json. Exit codes: 0 ok, 2 pending or uncertain (do not
+resend), 3 not configured, 4 gateway unavailable, 5 invalid request, 6
+transport failure. Only 3 and 4 are safe for a legacy DM fallback.
 `
 
 const topicHelp = `Reply to a forwarded Feishu topic message from the local session.
 
 Usage:
-  feishu-bot topic reply --message-id om_xxx --text-file -|PATH
-                         [--native ID] [--config PATH] [--json]
+  feishu-bot topic reply --message-id om_xxx (--text-file -|PATH | --from-transcript)
+                         [--native ID] [--harness claude|agy] [--transcript-path PATH]
+                         [--config PATH] [--quiet|-q] [--json]
 
---native defaults to $CLAUDE_CODE_SESSION_ID. --config defaults to
-$FEISHU_BOT_CONFIG, then ~/.feishu-bot/config.json. The shortest form is
-feishu-bot topic reply --message-id om_xxx --text-file -.
-
-Use the command included in the forwarded topic message. The gateway verifies
-that the message belongs to this adopted topic and that it has not been replied
-to already. Each forwarded message can be replied to once; a duplicate reply
-returns invalid_request (该消息已回复). Use notify to append later progress or
-completion updates to the same topic.
+--native defaults to $CLAUDE_CODE_SESSION_ID (claude) or
+$ANTIGRAVITY_CONVERSATION_ID (agy). --config defaults to $FEISHU_BOT_CONFIG,
+then ~/.feishu-bot/config.json. Normal final answers to forwarded messages are
+auto-delivered by the Stop hook; run topic reply directly only when overriding
+or customizing the reply. A successful manual reply clears any matching pending
+auto-reply so the Stop hook does not duplicate it.
 `

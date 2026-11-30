@@ -30,8 +30,12 @@ func (g *Gateway) adoptEndpointPath(native string) (string, bool) {
 }
 
 type storedAdoptEndpoint struct {
-	Socket        string `json:"socket"`
-	Token         string `json:"token"`
+	Harness       string `json:"harness,omitempty"`
+	Socket        string `json:"socket,omitempty"`
+	Token         string `json:"token,omitempty"`
+	AgyLSAddress  string `json:"agyLsAddress,omitempty"`
+	AgyCSRFToken  string `json:"agyCsrfToken,omitempty"`
+	AgyBin        string `json:"agyBin,omitempty"`
 	ConfigPath    string `json:"configPath,omitempty"`
 	HolderPID     int    `json:"holderPid"`
 	HolderStarted int64  `json:"holderStarted"`
@@ -49,20 +53,28 @@ func (g *Gateway) logEndpointError(event, native string, err error) {
 // works for this process.
 func (g *Gateway) persistAdoptEndpoint(endpoint adoptEndpoint) {
 	path, ok := g.adoptEndpointPath(endpoint.Native)
-	if !ok || strings.TrimSpace(endpoint.Socket) == "" || strings.TrimSpace(endpoint.Token) == "" {
+	if !ok || !endpoint.persistable() {
 		return
 	}
 	record, found, err := g.store.AdoptedTopicByNative(endpoint.Native)
 	if err != nil || !found || record.State != store.AdoptedOpen || !g.holderAlive(record) {
 		return
 	}
-	data, err := json.Marshal(storedAdoptEndpoint{
-		Socket:        endpoint.Socket,
-		Token:         endpoint.Token,
+	stored := storedAdoptEndpoint{
+		Harness:       endpoint.effectiveHarness(),
 		ConfigPath:    endpoint.ConfigPath,
 		HolderPID:     record.HolderPID,
 		HolderStarted: record.HolderStarted,
-	})
+	}
+	if endpoint.effectiveHarness() == "agy" {
+		stored.AgyLSAddress = endpoint.AgyLSAddress
+		stored.AgyCSRFToken = endpoint.AgyCSRFToken
+		stored.AgyBin = endpoint.AgyBin
+	} else {
+		stored.Socket = endpoint.Socket
+		stored.Token = endpoint.Token
+	}
+	data, err := json.Marshal(stored)
 	if err != nil {
 		return
 	}
@@ -83,6 +95,11 @@ func (g *Gateway) persistAdoptEndpoint(endpoint adoptEndpoint) {
 			_ = os.Remove(tempName)
 		}
 	}()
+	if err = temp.Chmod(0600); err != nil {
+		_ = temp.Close()
+		g.logEndpointError("adopt_endpoint_persist_failed", endpoint.Native, err)
+		return
+	}
 	if _, err = temp.Write(data); err != nil {
 		_ = temp.Close()
 		g.logEndpointError("adopt_endpoint_persist_failed", endpoint.Native, err)
@@ -127,19 +144,27 @@ func (g *Gateway) readAdoptEndpoint(native string) (adoptEndpoint, bool) {
 	if json.Unmarshal(data, &stored) != nil {
 		return adoptEndpoint{}, false
 	}
-	stored.Socket = strings.TrimSpace(stored.Socket)
-	if stored.Socket == "" || strings.TrimSpace(stored.Token) == "" {
-		return adoptEndpoint{}, false
+	harness := strings.ToLower(strings.TrimSpace(stored.Harness))
+	if harness == "" {
+		harness = "claude"
 	}
-	return adoptEndpoint{
-		Socket:        stored.Socket,
+	endpoint := adoptEndpoint{
+		Harness:       harness,
+		Socket:        strings.TrimSpace(stored.Socket),
 		Token:         stored.Token,
+		AgyLSAddress:  strings.TrimSpace(stored.AgyLSAddress),
+		AgyCSRFToken:  strings.TrimSpace(stored.AgyCSRFToken),
+		AgyBin:        strings.TrimSpace(stored.AgyBin),
 		ConfigPath:    stored.ConfigPath,
 		Native:        native,
 		HolderPID:     stored.HolderPID,
 		HolderStarted: stored.HolderStarted,
 		Restored:      true,
-	}, true
+	}
+	if !endpoint.persistable() {
+		return adoptEndpoint{}, false
+	}
+	return endpoint, true
 }
 
 func (g *Gateway) setRestoredAdoptEndpoint(room string, endpoint adoptEndpoint) {
@@ -204,6 +229,10 @@ func (g *Gateway) restoreAdoptEndpoints() {
 			continue
 		}
 		if !g.holderAlive(record) {
+			_ = os.Remove(path)
+			continue
+		}
+		if endpoint.effectiveHarness() != record.EffectiveHarness() {
 			_ = os.Remove(path)
 			continue
 		}

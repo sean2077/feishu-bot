@@ -32,13 +32,18 @@ feishu-bot config path|example|format|explain
 feishu-bot maintenance ack-uncertain [--config path] --before RFC3339|unix-ms
                            [--apply] [--json]
 feishu-bot session run --session FULL_SESSION_ID [--config path] [--env-file path]
-feishu-bot attach --config path [--user OPEN_ID] [--title TEXT]
-                  [--summary-file path|-] [--native ID] [--holder-pid PID]
-                  [--name NAME] [--json]
-feishu-bot notify --config path --summary-file path|- [--title TEXT]
-                  [--native ID] [--holder-pid PID] [--user OPEN_ID]
-                  [--name NAME] [--json]
-feishu-bot topic reply [--config path] [--native ID] --message-id om_xxx --text-file - [--json]
+feishu-bot attach [--config path] [--user OPEN_ID] [--title TEXT]
+                  [--summary-file path|- | --from-transcript] [--native ID]
+                  [--holder-pid PID] [--harness claude|agy] [--cwd path]
+                  [--transcript-path path] [--name NAME] [--quiet|-q] [--json]
+feishu-bot notify [--config path] [--summary-file path|- | --from-transcript | --arm-next-stop]
+                  [--title TEXT] [--native ID] [--holder-pid PID] [--user OPEN_ID]
+                  [--harness claude|agy] [--cwd path] [--transcript-path path]
+                  [--name NAME] [--quiet|-q] [--json]
+feishu-bot topic reply [--config path] [--native ID] [--harness claude|agy]
+                       --message-id om_xxx (--text-file -|path | --from-transcript)
+                       [--transcript-path path] [--quiet|-q] [--json]
+feishu-bot hook claude|agy prompt|pre-invocation|stop [--config path]
 feishu-bot topics [--config path] [--native ID] [--json]
 feishu-bot action <operation> '<parameters-json>'
 feishu-bot context
@@ -84,6 +89,12 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return err
 		}
+		if o.DeleteTextFile && o.TopicTextFile != "" && o.TopicTextFile != "-" {
+			defer func() { _ = os.Remove(o.TopicTextFile) }()
+		}
+		if o.DeleteSummaryFile && o.AttachSummaryFile != "" && o.AttachSummaryFile != "-" {
+			defer func() { _ = os.Remove(o.AttachSummaryFile) }()
+		}
 		if err := ctx.Err(); err != nil && o.Command != "help" && o.Command != "version" {
 			if o.Command == "run" {
 				return nil
@@ -120,8 +131,13 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			if o.Subcommand == "maintenance" {
 				text = maintenanceHelp
 			}
+			if o.Subcommand == "hook" {
+				text = hookHelp
+			}
 			_, err = io.WriteString(stdout, text)
 			return err
+		case "hook":
+			return runHook(ctx, o, os.Stdin, stdout)
 		case "version":
 			_, err = fmt.Fprintf(stdout, "feishu-bot %s\n", buildVersion())
 			return err

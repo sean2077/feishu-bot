@@ -28,13 +28,14 @@ type AdoptError struct {
 
 // NotifyRequest sends a task-result summary to the owner's adopted DM topic.
 // The first call creates the topic; later calls append one reply. Messaging
-// fields register the live CC inbox used for interactive relay.
+// and Agy fields register the live local relay endpoint for interactive relay.
 type NotifyRequest struct {
 	Kind            string `json:"kind,omitempty"`
 	ID              string `json:"id"`
 	At              int64  `json:"at"`
 	User            string `json:"user"`
 	Native          string `json:"native"`
+	Harness         string `json:"harness,omitempty"`
 	CWD             string `json:"cwd,omitempty"`
 	HolderPID       int    `json:"holderPid,omitempty"`
 	HolderStarted   int64  `json:"holderStarted,omitempty"`
@@ -44,6 +45,9 @@ type NotifyRequest struct {
 	ConfigPath      string `json:"configPath,omitempty"`
 	MessagingSocket string `json:"messagingSocket,omitempty"`
 	MessagingToken  string `json:"messagingToken,omitempty"`
+	AgyLSAddress    string `json:"agyLsAddress,omitempty"`
+	AgyCSRFToken    string `json:"agyCsrfToken,omitempty"`
+	AgyBin          string `json:"agyBin,omitempty"`
 }
 
 // NotifyResult uses snake_case because it is consumed by the external harness.
@@ -57,6 +61,7 @@ type NotifyResult struct {
 	SessionName   string      `json:"session_name,omitempty"`
 	TopicURL      string      `json:"topic_url,omitempty"`
 	Created       bool        `json:"created"`
+	Truncated     bool        `json:"truncated,omitempty"`
 	Warnings      []string    `json:"warnings,omitempty"`
 	Error         *AdoptError `json:"error,omitempty"`
 }
@@ -68,6 +73,7 @@ type TopicReplyRequest struct {
 	ID         string `json:"id"`
 	At         int64  `json:"at"`
 	Native     string `json:"native"`
+	Harness    string `json:"harness,omitempty"`
 	MessageID  string `json:"messageId"`
 	Text       string `json:"text"`
 	ConfigPath string `json:"configPath,omitempty"`

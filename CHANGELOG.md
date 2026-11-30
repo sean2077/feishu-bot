@@ -2,6 +2,10 @@
 
 ## Unreleased — Go 原生网关
 
+- 新增零二次生成的话题转递与通知链路：新增 `feishu-bot hook claude|agy prompt|pre-invocation|stop` 子命令（fail-open 退出 0，`agy` 始终先向 stdout 输出 `{}`），使用 `<dataDir>/relay-pending/` 0600 原子待发状态与平台脱离子进程（Unix `Setsid`、Windows `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS`）在 Stop hook 自动回传转递回复或 `--arm-next-stop` 预武装的通知；普通本地终端提问自动清除旧待回传状态。新增 `--from-transcript`（Claude 跳过 thinking/tool 块，`agy` 优先读取未截断的同目录 `transcript_full.jsonl`）、`--arm-next-stop`、`--quiet`／`-q`、`--harness`、`--cwd`、`--transcript-path`；精简转递包装提示，并在手动 `topic reply` 成功后自动清理对应待回传状态。
+- `notify` 与 `topic reply` 超长正文新增 `.md` 附件回退：超过长度上限时发送带「完整正文见附件」提示和页脚的截断预览，同时上传完整原文的临时 `.md` 文件并在上传后删除；上传失败时保留预览并以 warning 报告，`truncated` 保持准确。
+- 增强认领话题跨平台凭据恢复：`discoverLiveHolder` 在 `/proc` 不可用（Windows／macOS）或未取到凭据时，回退扫描本地 Pane Registry v1（`agent-panes`，支持 `AGENT_PANES_DIR`），核对存活 PID 与启动时间后补全中继凭据。
+- 新增 Antigravity (`agy`) 在线终端中继支持：`adopted_topics` 幂等补加 `harness` 列（默认空值兼容旧 Claude 记录），新增 `native.SendAgy`（经 `agy agentapi send-message` 隔离环境、10 秒超时、拒绝 `.cmd`/`.bat`、不泄漏 CSRF token），扩展 `dataDir/endpoints` 0600 持久化与重启恢复；`agy` 认领与通知不要求本机 Claude transcript，根卡片明确标注仅在线终端中继，本地终端退出后网关绝不启动 Claude Code worker 续跑并回复一次离线指引。同步精简 `skills/feishu/SKILL.md` 并将完整契约拆至 `skills/feishu/references/adoption-and-relay.md`。
 - 回复卡状态行不再在文字前加 `● `：状态已有内置图标，圆点属于重复标记。旧版紧凑卡仍按原形状识别，下一次状态更新时改写为新格式。
 - 回复卡片的状态行标题在 bot 名后追加会话名（`<bot 名> · <会话名>`），并行话题和会话可以一眼区分：认领话题取本地会话名，其他会话取 `/rename` 名称或首条消息派生的自动标题，名称超过 24 个字符时截断。没有可用名称时保持原来的 bot 名；`@<bot 名>` 提及、卡片标题配置和旧卡片识别不受影响。
 - 修正认领话题在终端仍存活时被网关另起会话接管：Claude Code 只把 inbox 凭据导出给子进程，终端进程自身环境里没有，此前发现逻辑因此总拿不到凭据，网关随即用同一 native session 启动自己的 worker，形成两个写入者。现在找到存活的 `cli` 终端即视为 holder：输入排队、绝不启动第二个写入者；inbox 凭据先读进程自身环境，缺失时从 socket 与注册表一致的直接子进程读取（Linux）。仍取不到凭据时话题提示在终端执行一次 `notify` 恢复转递。已登记 holder 存活但 endpoint 丢失（如网关重启）时也会按同一方式补回。
