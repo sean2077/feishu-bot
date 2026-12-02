@@ -552,6 +552,9 @@ func (g *Gateway) Message(ctx context.Context, original core.Message) error {
 		g.notify(g.refusalRoom(room, m), "消息未提交："+reason, &m)
 		return err
 	}
+	if cmd == "/feedback" {
+		return g.quotedFeedbackCommand(ctx, room, m, arg)
+	}
 	if room.Thread != "" && m.ThreadID == "" && contains(topicCommands, cmd) {
 		// A top-level command in a thread-scoped group has no topic to act on.
 		// Never guess the most recent topic; answer on the chat timeline.
