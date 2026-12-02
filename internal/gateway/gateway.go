@@ -157,7 +157,7 @@ type Gateway struct {
 	waiting                                                      map[string]bool
 	capacityWait                                                 map[string]capacityWait
 	residentBytes                                                func(context.Context) (int64, error)
-	profileWait                                                  map[string]string
+	configWait                                                   map[string]string
 	launchFailure                                                map[string]map[string]bool
 	wakes                                                        map[string]*dispatchWake
 	imageTimers                                                  map[string]imageWake
@@ -214,7 +214,7 @@ type Gateway struct {
 func New(c core.Config, st *store.Store, tr core.Transport, factory core.WorkerFactory, log core.Logger) *Gateway {
 	ctx, cancel := context.WithCancel(context.Background())
 	g := &Gateway{config: c, store: st, transport: tr, factory: factory, logger: log, ctx: ctx, cancel: cancel,
-		actions: map[string]*actionExecution{}, actionRunner: runActionCommand, slots: map[string]*slot{}, rates: map[string][]int64{}, waiting: map[string]bool{}, profileWait: map[string]string{}, launchFailure: map[string]map[string]bool{}, wakes: map[string]*dispatchWake{}, imageTimers: map[string]imageWake{}, outActive: map[string]bool{}, outCursor: map[string]outputCursor{}, stopBlocked: map[string]bool{}, identityLost: map[string]bool{}, stopHeld: map[string]int{}, receiptActive: map[string]*dispatchWake{}, approvals: map[string]*approval{}, otherBotRounds: map[string]otherBotRound{}, adoptNotice: map[string]bool{}, discoverCache: map[string]holderDiscovery{}, adoptEndpoints: map[string]adoptEndpoint{}, retryConfirm: map[string]int64{}, exportFailures: map[string]string{}}
+		actions: map[string]*actionExecution{}, actionRunner: runActionCommand, slots: map[string]*slot{}, rates: map[string][]int64{}, waiting: map[string]bool{}, configWait: map[string]string{}, launchFailure: map[string]map[string]bool{}, wakes: map[string]*dispatchWake{}, imageTimers: map[string]imageWake{}, outActive: map[string]bool{}, outCursor: map[string]outputCursor{}, stopBlocked: map[string]bool{}, identityLost: map[string]bool{}, stopHeld: map[string]int{}, receiptActive: map[string]*dispatchWake{}, approvals: map[string]*approval{}, otherBotRounds: map[string]otherBotRound{}, adoptNotice: map[string]bool{}, discoverCache: map[string]holderDiscovery{}, adoptEndpoints: map[string]adoptEndpoint{}, retryConfirm: map[string]int64{}, exportFailures: map[string]string{}}
 	g.adoptSender = native.SendInbox
 	g.agySender = native.SendAgy
 	g.exeLookup = exec.LookPath
@@ -857,7 +857,7 @@ func (g *Gateway) cancelLostSupplements(r core.Room) {
 }
 func (g *Gateway) kick(r core.Room) {
 	g.mu.Lock()
-	if g.closing || g.profileWait[r.Key] != "" || g.stopBlocked[r.Key] {
+	if g.closing || g.configWait[r.Key] != "" || g.stopBlocked[r.Key] {
 		g.mu.Unlock()
 		return
 	}
@@ -887,8 +887,8 @@ func (g *Gateway) kick(r core.Room) {
 					// 30-second sweep from re-dispatching and re-notifying. /model,
 					// /new or /resume clears the block after a deliberate change.
 					g.mu.Lock()
-					first := g.profileWait[r.Key] == ""
-					g.profileWait[r.Key] = err.Error()
+					first := g.configWait[r.Key] == ""
+					g.configWait[r.Key] = "model_profile"
 					delete(g.wakes, r.Key)
 					g.mu.Unlock()
 					if first {
@@ -896,17 +896,12 @@ func (g *Gateway) kick(r core.Room) {
 					}
 					return
 				}
-				if repeated {
-					// The same pending input already produced a failure notice.
-					// Keep it for a later retry without posting another card.
-				} else if errors.Is(err, store.ErrLaunchIdentityChanged) {
-					g.notify(r, "输入已保存。"+store.ErrLaunchIdentityChanged.Error(), nil)
-				} else {
+				if !repeated && !errors.Is(err, store.ErrLaunchIdentityChanged) {
 					g.notify(r, "输入已保存，但运行启动或交付失败；请查看服务诊断。", nil)
 				}
 			}
 			g.mu.Lock()
-			if !w.dirty || g.closing {
+			if !w.dirty || g.closing || g.configWait[r.Key] != "" {
 				delete(g.wakes, r.Key)
 				g.mu.Unlock()
 				return
@@ -918,10 +913,42 @@ func (g *Gateway) kick(r core.Room) {
 }
 func (g *Gateway) clearProfileWait(key string) {
 	g.mu.Lock()
-	delete(g.profileWait, key)
+	if g.configWait[key] == "model_profile" {
+		delete(g.configWait, key)
+	}
 	delete(g.launchFailure, key)
 	g.mu.Unlock()
 }
+
+// Called under the room dispatch lock. A restarted gateway rechecks the actual
+// workspace, while the original pending input retains its single recovery notice.
+func (g *Gateway) pauseLaunchIdentity(r core.Room, d core.Delivery) error {
+	var output string
+	err := g.store.Transaction(g.ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec("UPDATE inbox SET launch_notice=1 WHERE room=? AND id=? AND session=? AND status='queued' AND launch_notice=0", r.Key, d.Message.ID, d.SessionID)
+		if err != nil {
+			return err
+		}
+		changed, err := res.RowsAffected()
+		if err != nil || changed == 0 {
+			return err
+		}
+		output, err = g.saveOutput(tx, r, d.SessionID, launchWaitNotice, false, "", messageReply(d.Message), d.Message.ThreadID, DisplayCard("会话等待恢复", launchWaitNotice), origin(d.Message), "", "", "recovery", "")
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	g.mu.Lock()
+	g.configWait[r.Key] = "launch_identity"
+	g.mu.Unlock()
+	if output != "" {
+		g.task(func() { _, _ = g.deliverOutput(g.ctx, output, r, false) })
+	}
+	return nil
+}
+
+const launchWaitNotice = "上次启动时，工作目录或原生配置与原会话无法核对，输入已保存。请维护者恢复原目录和配置后重启网关，原输入会继续。如需改用当前配置，请执行 /new 并重新发送问题。可用 /status 查看当前状态。"
 
 type launchFailure struct {
 	err      error
@@ -1181,7 +1208,13 @@ func (g *Gateway) dispatch(r core.Room) (err error) {
 			if !keep {
 				g.removeSlot(s)
 			}
-			return err
+			if errors.Is(err, store.ErrLaunchIdentityChanged) {
+				if pauseErr := g.pauseLaunchIdentity(r, pending[0]); pauseErr != nil {
+					return g.markLaunchFailure(r, pending, pauseErr)
+				}
+				return err
+			}
+			return g.markLaunchFailure(r, pending, err)
 		}
 		if s.session.CCID == "" && !g.sessionIdentityLost(s.session.ID) {
 			// An earlier process may have reported its native session while

@@ -192,7 +192,7 @@ func (s *Store) initialize() error {
 			return err
 		}
 		for _, col := range []struct{ table, name, decl string }{
-			{"receipts", "sender", "TEXT"}, {"session_launch_identity", "config_override", "INTEGER NOT NULL DEFAULT 1"},
+			{"inbox", "launch_notice", "INTEGER NOT NULL DEFAULT 0"}, {"receipts", "sender", "TEXT"}, {"session_launch_identity", "config_override", "INTEGER NOT NULL DEFAULT 1"},
 			{"outbox", "card", "TEXT"}, {"outbox", "origins", "TEXT NOT NULL DEFAULT '[]'"}, {"outbox", "file_name", "TEXT"}, {"outbox", "file_path", "TEXT"},
 			{"outbox", "delivery_key", "TEXT"}, {"outbox", "initial_card", "TEXT"}, {"outbox", "retry_count", "INTEGER NOT NULL DEFAULT 0"}, {"outbox", "retry_after", "INTEGER NOT NULL DEFAULT 0"},
 			{"outbox", "file_target", "TEXT"}, {"outbox", "file_state", "TEXT NOT NULL DEFAULT 'none'"}, {"outbox", "delivery_error", "TEXT"}, {"outbox", "kind", "TEXT NOT NULL DEFAULT 'reply'"},

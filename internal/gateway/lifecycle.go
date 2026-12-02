@@ -234,6 +234,9 @@ func (g *Gateway) stopRoomGeneration(ctx context.Context, r core.Room, expected 
 		}
 		if e == nil {
 			held = g.stopHeld[r.Key]
+			if g.configWait[r.Key] == "launch_identity" {
+				delete(g.configWait, r.Key)
+			}
 			delete(g.stopBlocked, r.Key)
 			delete(g.stopHeld, r.Key)
 		}
