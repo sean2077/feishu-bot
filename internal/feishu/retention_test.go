@@ -352,3 +352,27 @@ func TestRetainedCardCannotBeResurrectedFromCreationJournal(t *testing.T) {
 		t.Fatalf("intentional prune was undone: recovered=%d writes=%d err=%v", count, writes, err)
 	}
 }
+
+func TestRetentionKeepsUnconfirmedFeedbackCleanup(t *testing.T) {
+	db := fixtureDB(t)
+	c, _ := fixtureClient(t, db, func(w http.ResponseWriter, r *http.Request) { t.Fatal("unexpected provider request") })
+	room := fixtureRoom(t, c)
+	old := time.Now().Add(-60 * 24 * time.Hour).UnixMilli()
+	seedCardState(t, db, room.Key, "om_pending", feedbackCardFixture("有用", "无用"), old, old)
+	if _, err := db.Exec("CREATE TABLE feedback_retirements(message TEXT PRIMARY KEY,state TEXT); INSERT INTO feedback_retirements VALUES('om_pending','sending')"); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"sending", "uncertain", "rejected", "confirmed"} {
+		if _, err := db.Exec("UPDATE feedback_retirements SET state=?", state); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Retain(context.Background(), time.Now().Add(-30*24*time.Hour), nil); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		_ = db.QueryRow("SELECT count(*) FROM feishu_cards WHERE message='om_pending'").Scan(&n)
+		if (n == 0) != (state == "confirmed") {
+			t.Fatalf("state %s; rows %d", state, n)
+		}
+	}
+}

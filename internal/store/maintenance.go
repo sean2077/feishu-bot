@@ -132,6 +132,8 @@ func maintenancePolicies(now, backgroundMS int64, feedbackExport ...bool) []main
 		feedbackProtect = feedbackUnexported
 	}
 	return []maintenancePolicy{
+		{"feedback_retirements", "feedback_retirements", "updated", "1", "EXISTS(SELECT 1 FROM feishu_cards c WHERE c.message=feedback_retirements.message)", "", now - 90*dayMS},
+		{"feedback_cards", "feedback_cards", "expires", "1", "", "", now},
 		{"card_controls", "card_controls", "expires", "1", "", "", now},
 		{"context_refs", "context_refs", "at", "1", pendingRoom("context_refs"), "", now - dayMS},
 		{"receipts", "receipts", "at", "desired=applied AND desired!='processing'", pendingSession("receipts"), "", now - 7*dayMS},

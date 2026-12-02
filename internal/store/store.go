@@ -33,6 +33,11 @@ CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, r
 CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, room TEXT NOT NULL, session TEXT NOT NULL, kind TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL, actor TEXT);
 CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, room TEXT NOT NULL, session TEXT NOT NULL, text TEXT NOT NULL, target TEXT, reply_to TEXT, thread_id TEXT, success INTEGER NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS action_runs(id TEXT PRIMARY KEY, room TEXT NOT NULL, session TEXT NOT NULL, action TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, approval TEXT);
+CREATE TABLE IF NOT EXISTS feedback_retirements(message TEXT PRIMARY KEY, state TEXT NOT NULL, updated INTEGER NOT NULL, retry_after INTEGER NOT NULL, platform_until INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS feedback_retirements_pending ON feedback_retirements(platform_until) WHERE state IN ('retry','uncertain','rejected');
+CREATE INDEX IF NOT EXISTS feedback_retirements_updated ON feedback_retirements(updated);
+CREATE TABLE IF NOT EXISTS feedback_cards(message TEXT PRIMARY KEY, room TEXT NOT NULL, session TEXT NOT NULL, output TEXT NOT NULL, yes_token TEXT NOT NULL, no_token TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS feedback_cards_expiry ON feedback_cards(expires);
 CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY, room TEXT NOT NULL, project TEXT NOT NULL, session TEXT NOT NULL, native_session TEXT, output TEXT NOT NULL, message TEXT NOT NULL, user TEXT NOT NULL, value TEXT NOT NULL, question TEXT NOT NULL, answer_summary TEXT NOT NULL, at INTEGER NOT NULL, UNIQUE(output,user));
 CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY, room TEXT NOT NULL, session TEXT NOT NULL, desired TEXT NOT NULL, applied TEXT, at INTEGER NOT NULL, sender TEXT);
 CREATE TABLE IF NOT EXISTS context_refs(room TEXT NOT NULL, id TEXT NOT NULL, message TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(room,id));

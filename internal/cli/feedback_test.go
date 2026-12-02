@@ -201,3 +201,34 @@ VALUES('two','room','p','session',NULL,'output2','message2','ou_two','useless','
 		t.Fatalf("writer-visible export = %s", out.String())
 	}
 }
+
+func TestFeedbackRetirementResolutionRequiresUnresolvedMessage(t *testing.T) {
+	dir := t.TempDir()
+	path := writeInstallConfig(t, dir)
+	c, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(c.DataDir, "gateway.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err = st.DB.Exec("INSERT INTO feedback_retirements(message,state,updated,retry_after) VALUES('om_answer','uncertain',0,0)"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		o, err := Parse([]string{"feedback", "resolve-retirement", "--config", path, "--message", "om_answer", "--result", "retry"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = runFeedbackCommand(context.Background(), o, &bytes.Buffer{})
+		if (err == nil) != (i == 0) {
+			t.Fatalf("attempt %d err=%v", i, err)
+		}
+	}
+	var state string
+	if err = st.DB.QueryRow("SELECT state FROM feedback_retirements WHERE message='om_answer'").Scan(&state); err != nil || state != "retry" {
+		t.Fatalf("state=%s err=%v", state, err)
+	}
+}

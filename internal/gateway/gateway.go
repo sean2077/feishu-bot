@@ -170,6 +170,8 @@ type Gateway struct {
 	statusLocks                                                  keyedLocks
 	feedbackLocks                                                keyedLocks
 	poolMu, sweepMu                                              sync.Mutex
+	feedbackSweepMu                                              sync.Mutex
+	feedbackCursor                                               string
 	maintenanceMu                                                sync.Mutex
 	maintenanceNoProgress                                        int
 	maintenanceStalled                                           bool
@@ -221,6 +223,11 @@ func New(c core.Config, st *store.Store, tr core.Transport, factory core.WorkerF
 	}
 	if _, err := rand.Read(g.historyKey[:]); err != nil {
 		panic("cannot initialize history cursor authentication")
+	}
+	// An interrupted provider write must be explicitly reconciled. The
+	// production gateway holds its exclusive service lock before construction.
+	if _, err := st.DB.Exec("UPDATE feedback_retirements SET state='uncertain' WHERE state='sending'"); err != nil && log != nil {
+		log("feedback_expiry_recovery_failed", core.Args{})
 	}
 	g.secrets = config.Secrets(c)
 	g.capacityWait = map[string]capacityWait{}
@@ -551,6 +558,9 @@ func (g *Gateway) Message(ctx context.Context, original core.Message) error {
 		}
 		g.notify(g.refusalRoom(room, m), "消息未提交："+reason, &m)
 		return err
+	}
+	if cmd == "/feedback" {
+		return g.quotedFeedbackCommand(ctx, room, m, arg)
 	}
 	if room.Thread != "" && m.ThreadID == "" && contains(topicCommands, cmd) {
 		// A top-level command in a thread-scoped group has no topic to act on.
