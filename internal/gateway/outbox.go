@@ -383,6 +383,7 @@ func (g *Gateway) deliverOutput(ctx context.Context, id string, r core.Room, exp
 			g.pendingOutputNotice(ctx, o, r, target, "主动发送的文件尚未确认送达；本轮未标记完成。可用 /outputs 查看记录。")
 			return errDeferredDelivery
 		}
+		var acknowledgedFeedback core.Args
 		if !o.fileOnly() && o.FileName != "" && knownFile {
 			phase = "card_finalize"
 			card := g.deliveredOutputCard(o, r)
@@ -390,6 +391,7 @@ func (g *Gateway) deliverOutput(ctx context.Context, id string, r core.Room, exp
 			if e := g.updateOutputCard(finalCtx, id, r, target, card); e != nil {
 				return e
 			}
+			acknowledgedFeedback = card
 		}
 		// A text-only reply has no later card_finalize step, so drop the retry
 		// action here. The answer is already delivered; a failed cosmetic refresh
@@ -401,6 +403,8 @@ func (g *Gateway) deliverOutput(ctx context.Context, id string, r core.Room, exp
 					return e
 				}
 				g.audit(r.Key, "output_controls_refresh_failed", core.Args{"output": o.ID, "error": e.Error()})
+			} else {
+				acknowledgedFeedback = card
 			}
 		}
 		res, e := g.store.DB.Exec(`UPDATE outbox SET state='done',delivery_error=NULL,retry_count=0,retry_after=0 WHERE id=? AND state='sending'`, id)
@@ -412,6 +416,7 @@ func (g *Gateway) deliverOutput(ctx context.Context, id string, r core.Room, exp
 			return errCancelledDelivery
 		}
 		if o.Kind == "reply" {
+			g.rememberDeliveredFeedback(ctx, target, acknowledgedFeedback, o)
 			g.settleReceipts(r.Key, o.Session, o.Origins, o.Success)
 		}
 		return nil

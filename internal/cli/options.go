@@ -11,17 +11,17 @@ import (
 )
 
 type Options struct {
-	Command, Subcommand                string
-	ConfigPath                         string
-	ConfigExplicit                     bool
-	Probe, ProbeFeishu                 bool
-	VerifyChat                         string
-	ActionArgs                         []string
-	FeedbackValue, FeedbackSince       string
-	FeedbackProject                    string
-	ExplainChat, ExplainUser, ChatType string
-	Mentioned, SenderBot               bool
-	SessionID                          string
+	Command, Subcommand                              string
+	ConfigPath                                       string
+	ConfigExplicit                                   bool
+	Probe, ProbeFeishu                               bool
+	VerifyChat                                       string
+	ActionArgs                                       []string
+	FeedbackValue, FeedbackSince                     string
+	FeedbackProject, FeedbackMessage, FeedbackResult string
+	ExplainChat, ExplainUser, ChatType               string
+	Mentioned, SenderBot                             bool
+	SessionID                                        string
 
 	AttachUser, AttachTitle, AttachSummaryFile string
 	AttachNative, AttachName                   string
@@ -88,7 +88,7 @@ func Parse(args []string) (Options, error) {
 			return o, nil
 		}
 		o.Subcommand = args[1]
-		if o.Subcommand != "export" {
+		if o.Subcommand != "export" && o.Subcommand != "resolve-retirement" {
 			return o, errors.New("unknown feedback command; use feishu-bot feedback --help")
 		}
 		return parseFeedback(args[2:], o)

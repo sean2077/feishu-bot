@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 	"strconv"
@@ -20,6 +21,10 @@ Usage:
   feishu-bot feedback export [--config PATH] [--value useless|useful|all]
                              [--since RFC3339|DAYS] [--project ID]
 
+  feishu-bot feedback resolve-retirement --message ID --result hidden|retry [--config PATH]
+
+After inspecting the named answer in Feishu, "hidden" confirms that the buttons
+are gone. "retry" explicitly authorizes another removal if still visible.
 --value defaults to useless. --since accepts an RFC3339 timestamp or a
 non-negative number of days before now. Output contains user questions,
 answer summaries and open_ids; treat the exported file as sensitive.
@@ -28,6 +33,12 @@ answer summaries and open_ids; treat the exported file as sensitive.
 func parseFeedback(args []string, o Options) (Options, error) {
 	o.FeedbackValue = "useless"
 	seen := map[string]bool{}
+	options := map[string]*string{"--config": &o.ConfigPath}
+	if o.Subcommand == "resolve-retirement" {
+		options["--message"], options["--result"] = &o.FeedbackMessage, &o.FeedbackResult
+	} else {
+		options["--value"], options["--since"], options["--project"] = &o.FeedbackValue, &o.FeedbackSince, &o.FeedbackProject
+	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--help" || arg == "-h" {
@@ -36,7 +47,7 @@ func parseFeedback(args []string, o Options) (Options, error) {
 			return o, nil
 		}
 		matched := false
-		for name, dst := range map[string]*string{"--config": &o.ConfigPath, "--value": &o.FeedbackValue, "--since": &o.FeedbackSince, "--project": &o.FeedbackProject} {
+		for name, dst := range options {
 			if arg != name && !strings.HasPrefix(arg, name+"=") {
 				continue
 			}
@@ -61,11 +72,14 @@ func parseFeedback(args []string, o Options) (Options, error) {
 	if o.FeedbackValue != "useless" && o.FeedbackValue != "useful" && o.FeedbackValue != "all" {
 		return o, errors.New("--value must be useless, useful or all")
 	}
+	if o.Subcommand == "resolve-retirement" && (o.FeedbackMessage == "" || (o.FeedbackResult != "hidden" && o.FeedbackResult != "retry")) {
+		return o, errors.New("provide --message and --result hidden|retry after checking the card")
+	}
 	return resolveOptions(&o)
 }
 
 func runFeedbackCommand(ctx context.Context, o Options, out io.Writer) error {
-	if o.Subcommand != "export" {
+	if o.Subcommand != "export" && o.Subcommand != "resolve-retirement" {
 		return errors.New("unknown feedback command")
 	}
 	path, found, err := resolveConfigPath(o)
@@ -77,6 +91,30 @@ func runFeedbackCommand(ctx context.Context, o Options, out io.Writer) error {
 	}
 	c, err := config.Load(path)
 	if err != nil {
+		return err
+	}
+	if o.Subcommand == "resolve-retirement" {
+		st, err := store.OpenExisting(filepath.Join(c.DataDir, "gateway.sqlite"))
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		state := "confirmed"
+		if o.FeedbackResult == "retry" {
+			state = "retry"
+		}
+		res, err := st.DB.ExecContext(ctx, "UPDATE feedback_retirements SET state=?,retry_after=0,updated=? WHERE message=? AND state IN ('uncertain','rejected')", state, time.Now().UnixMilli(), o.FeedbackMessage)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return errors.New("no uncertain or rejected feedback retirement for this message")
+		}
+		_, err = fmt.Fprintln(out, state)
 		return err
 	}
 	since, err := feedbackSince(o.FeedbackSince)

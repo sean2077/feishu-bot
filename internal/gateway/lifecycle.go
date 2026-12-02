@@ -434,6 +434,11 @@ func (g *Gateway) Sweep(ctx context.Context, now int64) {
 		}
 		g.logger("store_maintenance", detail)
 	}
+	g.task(func() {
+		ctx, cancel := context.WithTimeout(g.ctx, 10*time.Second)
+		defer cancel()
+		g.reconcileFeedbackCards(ctx, now)
+	})
 	g.retainCards(ctx, now)
 	g.reconcileOrphanedInputs(ctx)
 	g.retryUsage(ctx)

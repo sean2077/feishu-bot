@@ -50,6 +50,13 @@ func newFeedbackFixture(t *testing.T, enabled bool, perMinute int) *feedbackFixt
 	if err := f.g.bindQuickControls("feedback-card", delivered); err != nil {
 		t.Fatal(err)
 	}
+	// Seed the acknowledged pre-upgrade CardKit snapshot and message mapping.
+	if _, err := f.s.DB.Exec("INSERT INTO feishu_cards(message,card,room,snapshot) VALUES(?,?,?,?)", "feedback-card", "card-id", r.Key, jsonText(delivered)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.RecordOutput("feedback-card", r.Key, session.ID); err != nil {
+		t.Fatal(err)
+	}
 	return &feedbackFixture{f: f, room: r, session: session.ID, output: output, card: delivered}
 }
 
@@ -193,26 +200,24 @@ func TestFeedbackClickAuthorizationBindingAndRate(t *testing.T) {
 	}
 }
 
-func TestFeedbackBindingAndSessionSwitchInvalidate(t *testing.T) {
+func TestFeedbackSurvivesRestartAndArchivedSession(t *testing.T) {
 	x := newFeedbackFixture(t, true, 100)
-	if _, err := x.f.s.DB.Exec("UPDATE card_controls SET revision='stale' WHERE message='feedback-card'"); err != nil {
+	token := x.token(t, "feedback_useful")
+	if _, err := x.f.s.DB.Exec("UPDATE sessions SET state='archived' WHERE id=?", x.session); err != nil {
 		t.Fatal(err)
 	}
-	if got := x.click(t, "member", "feedback_useful"); !strings.Contains(got, "过期") {
-		t.Fatalf("stale card toast = %q", got)
-	}
-	if _, _, _, _, _, count := x.feedback(t); count != 0 {
-		t.Fatal("stale card stored feedback")
-	}
-	y := newFeedbackFixture(t, true, 100)
-	if _, err := y.f.s.DB.Exec("UPDATE sessions SET state='archived' WHERE id=?", y.session); err != nil {
+	if _, err := x.f.s.DB.Exec("DELETE FROM card_controls"); err != nil {
 		t.Fatal(err)
 	}
-	if got := y.click(t, "member", "feedback_useful"); !strings.Contains(got, "过期") {
-		t.Fatalf("switched session toast = %q", got)
+	// A gateway restart rotates the signing key used for live controls.
+	x.f.g.historyKey[0] ^= 1
+	a := core.CardAction{UserID: "member", ChatID: x.room.ChatID, MessageID: "feedback-card", Value: core.Args{"quick_control": token}}
+	if got, err := x.f.g.Action(context.Background(), a); err != nil || got != "已记录：有用" {
+		t.Fatalf("%q %v", got, err)
 	}
-	if _, _, _, _, _, count := y.feedback(t); count != 0 {
-		t.Fatal("switched session stored feedback")
+	a.Value = core.Args{"quick_control": x.token(t, "feedback_useless")}
+	if got, err := x.f.g.Action(context.Background(), a); err != nil || got != "此回答的反馈按钮已更新。" {
+		t.Fatalf("unissued token: %q %v", got, err)
 	}
 }
 
@@ -383,5 +388,96 @@ func TestFeedbackMissingOriginLeavesQuestionEmpty(t *testing.T) {
 	_, _, question, _, _, _ := x.feedback(t)
 	if question != "" {
 		t.Fatalf("missing origin question = %q", question)
+	}
+}
+
+func TestFeedbackRecoversPrunedOutputOnlyWithCompletionReceipt(t *testing.T) {
+	x := newFeedbackFixture(t, true, 100)
+	if _, err := x.f.s.DB.Exec("DELETE FROM outbox WHERE id=?", x.output); err != nil {
+		t.Fatal(err)
+	}
+	if got := x.click(t, "member", "feedback_useful"); got != "此回答的反馈已结束。" {
+		t.Fatal(got)
+	}
+	x.f.g.audit(x.room.Key, "turn_delivery", core.Args{"session": x.session, "output": x.output, "outboxState": "done"})
+	if got := x.click(t, "member", "feedback_useful"); got != "已记录：有用" {
+		t.Fatal(got)
+	}
+	_, _, _, answer, _, _ := x.feedback(t)
+	if answer != "answer text" {
+		t.Fatalf("answer %q", answer)
+	}
+}
+
+func TestFeedbackWindowsUseOriginalConfirmedSend(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		age       time.Duration
+		wantState string
+		wantEdits int
+	}{
+		{"active", buttonLifetime - time.Minute, "", 0},
+		{"retire-in-time", buttonLifetime + time.Minute, "confirmed", 1},
+		{"platform-expired", platformCardLifetime + time.Minute, "platform_expired", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newFeedbackFixture(t, true, 100)
+			now := time.Now()
+			if _, err := x.f.s.DB.Exec("CREATE TABLE feishu_deliveries(message TEXT,step TEXT,state TEXT,first_attempt INTEGER)"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := x.f.s.DB.Exec("INSERT INTO feishu_deliveries VALUES('feedback-card','message','confirmed',?)", now.Add(-tc.age).UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			x.f.g.reconcileFeedbackCards(context.Background(), now.UnixMilli())
+			var state string
+			_ = x.f.s.DB.QueryRow("SELECT state FROM feedback_retirements WHERE message='feedback-card'").Scan(&state)
+			if state != tc.wantState {
+				t.Fatalf("state %q", state)
+			}
+			edits := feedbackUpdates(t, x.f)
+			if len(edits) != tc.wantEdits {
+				t.Fatalf("edits %d", len(edits))
+			}
+			if len(edits) > 0 && (edits[0].ElementID != "gateway_quick_fb" || edits[0].Element["tag"] != "markdown" || edits[0].Element["behaviors"] != nil) {
+				t.Fatal("feedback row still actionable")
+			}
+			if tc.wantState != "" && x.click(t, "member", "feedback_useful") != feedbackButtonClosed {
+				t.Fatal("expired button accepted")
+			}
+			if got, err := x.f.g.recordQuotedFeedback(context.Background(), x.room, "feedback-card", "member", "useful"); err != nil || got != "已记录：有用" {
+				t.Fatalf("quoted %q %v", got, err)
+			}
+		})
+	}
+}
+
+func TestFeedbackRetirementOnlyRetriesExplicitTemporaryFailure(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		state  string
+		writes int
+	}{
+		{fixtureDeliveryFailure{retryable: true}, "retry", 2},
+		{fixtureDeliveryFailure{uncertain: true}, "uncertain", 1},
+		{fixtureDeliveryFailure{}, "rejected", 1},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			x := newFeedbackFixture(t, true, 100)
+			now := time.Now()
+			if _, err := x.f.s.DB.Exec("UPDATE outputs SET at=? WHERE id='feedback-card'", now.Add(-buttonLifetime-time.Minute).UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			writes := 0
+			x.f.tr.elementUpdateHook = func(context.Context, string, []core.CardElementUpdate) error { writes++; return tc.err }
+			for _, shift := range []time.Duration{0, 2 * time.Minute} {
+				x.f.g.feedbackCursor = ""
+				x.f.g.reconcileFeedbackCards(context.Background(), now.Add(shift).UnixMilli())
+			}
+			var state string
+			if err := x.f.s.DB.QueryRow("SELECT state FROM feedback_retirements WHERE message='feedback-card'").Scan(&state); err != nil || state != tc.state || writes != tc.writes {
+				t.Fatalf("state=%s err=%v writes=%d", state, err, writes)
+			}
+		})
 	}
 }

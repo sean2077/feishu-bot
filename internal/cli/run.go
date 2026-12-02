@@ -49,6 +49,7 @@ feishu-bot action <operation> '<parameters-json>'
 feishu-bot context
 feishu-bot feedback export [--config path] [--value useless|useful|all]
                            [--since RFC3339|days] [--project id]
+feishu-bot feedback resolve-retirement --message ID --result hidden|retry [--config path]
 feishu-bot version
 
 Feedback export contains user questions, answer summaries and open_ids;

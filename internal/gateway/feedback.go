@@ -18,7 +18,7 @@ func (g *Gateway) feedbackEnabled(r core.Room) bool {
 }
 
 // feedbackControls are appended only to the final, delivered reply card. The
-// tokens share the quick-control revision and card binding. CardKit limits
+// tokens are bound to the original feedback message until expiry. CardKit limits
 // element_id to 20 characters; longer IDs are truncated server-side and
 // collide, which the API reports as code 300301 (duplicate element_id).
 func (g *Gateway) feedbackControls(r core.Room, session, output, revision string) []any {
@@ -38,10 +38,14 @@ func (g *Gateway) feedbackControls(r core.Room, session, output, revision string
 
 func (g *Gateway) feedbackButton(r core.Room, session, output, revision, action, elementID, label string) core.Args {
 	p := quickControl{Room: r.Key, Session: session, Output: output, Revision: revision, Action: action}
+	return feedbackTokenButton(g.signQuick(p), elementID, label)
+}
+
+func feedbackTokenButton(token, elementID, label string) core.Args {
 	b := button(label, nil, "default")
 	delete(b, "value")
 	b["element_id"] = elementID
-	b["behaviors"] = []any{core.Args{"type": "callback", "value": core.Args{"quick_control": g.signQuick(p)}}}
+	b["behaviors"] = []any{core.Args{"type": "callback", "value": core.Args{"quick_control": token}}}
 	return b
 }
 
@@ -74,29 +78,33 @@ func (g *Gateway) feedbackCounts(ctx context.Context, output string) (map[string
 // keyed lock serializes refreshes per card and reads the counts immediately
 // before sending, so concurrent clicks converge on the latest values even when
 // an earlier refresh finishes later.
-func (g *Gateway) refreshFeedbackCounts(ctx context.Context, r core.Room, p quickControl, messageID string) {
+func (g *Gateway) refreshFeedbackCounts(ctx context.Context, r core.Room, f feedbackCard, messageID string) {
 	updater, ok := g.transport.(core.CardElementUpdater)
 	if !ok {
-		g.audit(r.Key, "feedback_count_refresh_skipped", core.Args{"output": p.Output, "message": messageID, "reason": "unsupported_transport"})
+		g.audit(r.Key, "feedback_count_refresh_skipped", core.Args{"output": f.output, "message": messageID, "reason": "unsupported_transport"})
 		return
 	}
 	unlock := g.feedbackLocks.lock(messageID)
 	defer unlock()
-	counts, err := g.feedbackCounts(ctx, p.Output)
+	var retiring bool
+	if f.buttonDeadline() <= time.Now().UnixMilli() || g.store.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM feedback_retirements WHERE message=?)", messageID).Scan(&retiring) != nil || retiring {
+		return
+	}
+	counts, err := g.feedbackCounts(ctx, f.output)
 	if err != nil {
-		g.audit(r.Key, "feedback_count_refresh_failed", core.Args{"output": p.Output, "message": messageID, "error": core.Redact(err.Error(), g.secrets)})
+		g.audit(r.Key, "feedback_count_refresh_failed", core.Args{"output": f.output, "message": messageID, "error": core.Redact(err.Error(), g.secrets)})
 		return
 	}
 	updates := []core.CardElementUpdate{
-		{ElementID: "gateway_quick_fb_yes", Element: g.feedbackButton(r, p.Session, p.Output, p.Revision, "feedback_useful", "gateway_quick_fb_yes", feedbackLabel("有用", counts["useful"]))},
-		{ElementID: "gateway_quick_fb_no", Element: g.feedbackButton(r, p.Session, p.Output, p.Revision, "feedback_useless", "gateway_quick_fb_no", feedbackLabel("无用", counts["useless"]))},
+		{ElementID: "gateway_quick_fb_yes", Element: feedbackTokenButton(f.yes, "gateway_quick_fb_yes", feedbackLabel("有用", counts["useful"]))},
+		{ElementID: "gateway_quick_fb_no", Element: feedbackTokenButton(f.no, "gateway_quick_fb_no", feedbackLabel("无用", counts["useless"]))},
 	}
 	if err = updater.UpdateElements(ctx, messageID, updates); err != nil {
 		if errors.Is(err, core.ErrCardNotEntity) {
-			g.audit(r.Key, "feedback_count_refresh_skipped", core.Args{"output": p.Output, "message": messageID, "reason": "not_cardkit"})
+			g.audit(r.Key, "feedback_count_refresh_skipped", core.Args{"output": f.output, "message": messageID, "reason": "not_cardkit"})
 			return
 		}
-		g.audit(r.Key, "feedback_count_refresh_failed", core.Args{"output": p.Output, "message": messageID, "error": core.Redact(err.Error(), g.secrets)})
+		g.audit(r.Key, "feedback_count_refresh_failed", core.Args{"output": f.output, "message": messageID, "error": core.Redact(err.Error(), g.secrets)})
 	}
 }
 
@@ -125,38 +133,25 @@ func replyCardDone(card core.Args) bool {
 	return false
 }
 
-func (g *Gateway) recordFeedback(ctx context.Context, r core.Room, p quickControl, a core.CardAction, value string) (string, error) {
-	project, ok := g.config.Project(r.ProjectID)
-	if !ok || !project.Feedback.Enabled {
-		return "反馈功能未启用。", nil
-	}
-	if p.Output == "" || a.MessageID == "" {
-		return "交付记录不存在或已失效。", nil
-	}
-	o, err := g.outputContext(ctx, p.Output)
-	if err != nil || o.Room != r.Key || o.Session != p.Session || o.Kind != "reply" || !o.Success || o.State != "done" {
-		return "交付记录不存在或已失效。", nil
-	}
-	question := cut(core.Redact(g.feedbackQuestion(ctx, r.Key, o.Origins), g.secrets), 4000)
-	answer := cut(core.Redact(o.Text, g.secrets), 2000)
+func (g *Gateway) recordFeedback(ctx context.Context, r core.Room, f feedbackCard, a core.CardAction, value string, button bool) (string, error) {
 	var native sql.NullString
-	_ = g.store.DB.QueryRowContext(ctx, "SELECT cc FROM sessions WHERE id=?", o.Session).Scan(&native)
+	_ = g.store.DB.QueryRowContext(ctx, "SELECT cc FROM sessions WHERE id=?", f.session).Scan(&native)
 	result, err := g.store.DB.ExecContext(ctx, `INSERT INTO feedback(id,room,project,session,native_session,output,message,user,value,question,answer_summary,at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+SELECT ?,?,?,?,?,?,?,?,?,?,?,? FROM feedback_cards fc WHERE fc.message=? AND fc.expires>unixepoch('subsec')*1000 AND (?=0 OR (fc.expires-?>unixepoch('subsec')*1000 AND NOT EXISTS(SELECT 1 FROM feedback_retirements r WHERE r.message=fc.message)))
 ON CONFLICT(output,user) DO NOTHING`,
-		core.NewID(), r.Key, r.ProjectID, o.Session, nullString(native.String), o.ID, a.MessageID, a.UserID, value, question, answer, time.Now().UnixMilli())
+		core.NewID(), r.Key, r.ProjectID, f.session, nullString(native.String), f.output, a.MessageID, a.UserID, value, f.question, f.answer, time.Now().UnixMilli(), f.message, button, (feedbackLifetime - buttonLifetime).Milliseconds())
 	if err != nil {
-		g.audit(r.Key, "feedback_store_failed", core.Args{"output": o.ID, "error": core.Redact(err.Error(), g.secrets)})
+		g.audit(r.Key, "feedback_store_failed", core.Args{"output": f.output, "error": core.Redact(err.Error(), g.secrets)})
 		return "反馈记录失败，请稍后再试。", nil
 	}
 	inserted, err := result.RowsAffected()
 	if err != nil {
-		g.audit(r.Key, "feedback_store_failed", core.Args{"output": o.ID, "error": core.Redact(err.Error(), g.secrets)})
+		g.audit(r.Key, "feedback_store_failed", core.Args{"output": f.output, "error": core.Redact(err.Error(), g.secrets)})
 		return "反馈记录失败，请稍后再试。", nil
 	}
 	if inserted == 0 {
 		var existing string
-		_ = g.store.DB.QueryRowContext(ctx, "SELECT value FROM feedback WHERE output=? AND user=?", o.ID, a.UserID).Scan(&existing)
+		_ = g.store.DB.QueryRowContext(ctx, "SELECT value FROM feedback WHERE output=? AND user=?", f.output, a.UserID).Scan(&existing)
 		label := "已反馈过"
 		if existing == "useful" {
 			label = "有用"
@@ -164,12 +159,15 @@ ON CONFLICT(output,user) DO NOTHING`,
 			label = "无用"
 		}
 		if existing == "" {
-			return "你已反馈过（每人只能反馈一次）", nil
+			if button {
+				return feedbackButtonClosed, nil
+			}
+			return "此回答的反馈已结束。", nil
 		}
 		return "你已反馈过：" + label + "（每人只能反馈一次）", nil
 	}
-	g.audit(r.Key, "feedback_recorded", core.Args{"session": o.Session, "output": o.ID, "value": value})
-	g.task(func() { g.refreshFeedbackCounts(g.ctx, r, p, a.MessageID) })
+	g.audit(r.Key, "feedback_recorded", core.Args{"session": f.session, "output": f.output, "value": value})
+	g.task(func() { g.refreshFeedbackCounts(g.ctx, r, f, a.MessageID) })
 	if value == "useful" {
 		return "已记录：有用", nil
 	}

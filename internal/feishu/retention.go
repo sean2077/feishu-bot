@@ -138,6 +138,10 @@ func (c *Client) Retain(ctx context.Context, before time.Time, protected []strin
 	if err != nil {
 		return 0, errors.New("feishu: outbox references are unavailable")
 	}
+	var hasFeedbackMaintenance bool
+	if err := c.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='feedback_retirements')").Scan(&hasFeedbackMaintenance); err != nil {
+		return 0, err
+	}
 	var removed int64
 	lastAt, lastMessage, err := c.maintenanceCursor(ctx, "cards")
 	if err != nil {
@@ -183,7 +187,7 @@ func (c *Client) Retain(ctx context.Context, before time.Time, protected []strin
 				continue
 			}
 			cardUnlock := c.locks.lock("card:" + value.message)
-			n, e := c.pruneCard(ctx, value.message, before, keep, columns)
+			n, e := c.pruneCard(ctx, value.message, before, keep, columns, hasFeedbackMaintenance)
 			cardUnlock()
 			removed += n
 			if e != nil {
@@ -205,7 +209,7 @@ func (c *Client) Retain(ctx context.Context, before time.Time, protected []strin
 	return removed, nil
 }
 
-func (c *Client) pruneCard(ctx context.Context, message string, before time.Time, keep map[string]bool, columns outboxColumns) (int64, error) {
+func (c *Client) pruneCard(ctx context.Context, message string, before time.Time, keep map[string]bool, columns outboxColumns, hasFeedbackMaintenance bool) (int64, error) {
 	ids, err := c.cardDeliveryIDs(ctx, message)
 	if err != nil {
 		return 0, err
@@ -230,7 +234,13 @@ func (c *Client) pruneCard(ctx context.Context, message string, before time.Time
 	if err != nil || unresolved != 0 {
 		return 0, err
 	}
-	result, err := tx.ExecContext(ctx, `DELETE FROM feishu_cards WHERE message=? AND EXISTS
+	// Keep the mapping until the feedback UI has been retired or the gateway
+	// verified its removal. Standalone clients have no permanent vote bindings.
+	feedbackGuard := ""
+	if hasFeedbackMaintenance {
+		feedbackGuard = ` AND (instr(snapshot,'"gateway_quick_fb_yes"')=0 OR EXISTS(SELECT 1 FROM feedback_retirements r WHERE r.message=feishu_cards.message AND r.state IN ('confirmed','platform_expired')))`
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM feishu_cards WHERE message=?`+feedbackGuard+` AND EXISTS
 		(SELECT 1 FROM feishu_card_lifecycle l WHERE l.message=feishu_cards.message AND l.terminal_at>0 AND l.terminal_at<? AND l.updated_at<?)`, message, before.UnixMilli(), before.UnixMilli())
 	if err != nil {
 		return 0, err

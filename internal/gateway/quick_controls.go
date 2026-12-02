@@ -319,6 +319,14 @@ func (g *Gateway) quickAction(ctx context.Context, a core.CardAction) (string, b
 		return "", true, err
 	}
 	p, valid := g.readQuick(token)
+	isFeedback := p.Action == "feedback_useful" || p.Action == "feedback_useless"
+	if !valid {
+		_, isFeedback = feedbackPayload(token)
+	}
+	if isFeedback {
+		text, err := g.feedbackAction(ctx, a, token)
+		return text, true, err
+	}
 	if !valid {
 		return "此快捷操作已失效，请使用最新卡片或命令。", true, nil
 	}
@@ -439,13 +447,6 @@ func (g *Gateway) quickAction(ctx context.Context, a core.CardAction) (string, b
 		}
 		g.task(func() { g.quickStop(r, a, p) })
 		return "已请求停止这次前台运行。", true, nil
-	case "feedback_useful", "feedback_useless":
-		value := "useful"
-		if p.Action == "feedback_useless" {
-			value = "useless"
-		}
-		text, err := g.recordFeedback(ctx, r, p, a, value)
-		return text, true, err
 	case "retry":
 		o, err := g.outputContext(ctx, p.Output)
 		allowed := err == nil && p.Output != "" && o.Room == r.Key && o.Session == p.Session && g.outputAllowedContext(ctx, o, r)
