@@ -13,7 +13,7 @@ import (
 	"unicode"
 )
 
-var phases = map[string]string{"not_started": "尚未启动", "suspended": "已暂停运行，保留会话", "starting": "正在启动原生会话", "stopping": "正在停止，等待退出确认", "termination_unconfirmed": "停止未确认，需要维护者检查", "compacting": "正在整理原生上下文", "awaiting_answer": "等待审批或回答", "working": "处理中", "delivery_pending": "有输出尚未完整送达", "queued": "输入已保存，等待运行", "background": "原生后台工作或监控中", "connected_unknown": "已连接，后台状态尚未确认", "idle": "空闲，可继续对话", "awaiting_terminal_exit": "本地终端仍在使用该会话，退出后自动继续", "adoption_pending": "本地会话认领处理中", "adoption_uncertain": "本地会话认领结果未确认"}
+var phases = map[string]string{"launch_identity": "工作目录或原生配置与原会话不匹配，已暂停派发", "model_profile": "模型配置不可用，已暂停派发", "not_started": "尚未启动", "suspended": "已暂停运行，保留会话", "starting": "正在启动原生会话", "stopping": "正在停止，等待退出确认", "termination_unconfirmed": "停止未确认，需要维护者检查", "compacting": "正在整理原生上下文", "awaiting_answer": "等待审批或回答", "working": "处理中", "delivery_pending": "有输出尚未完整送达", "queued": "输入已保存，等待运行", "background": "原生后台工作或监控中", "connected_unknown": "已连接，后台状态尚未确认", "idle": "空闲，可继续对话", "awaiting_terminal_exit": "本地终端仍在使用该会话，退出后自动继续", "adoption_pending": "本地会话认领处理中", "adoption_uncertain": "本地会话认领结果未确认"}
 
 func jsonPretty(v any) string { b, _ := json.MarshalIndent(v, "", "  "); return string(b) }
 func (g *Gateway) statusView(r core.Room) (core.Args, error) {
@@ -121,10 +121,20 @@ func (g *Gateway) statusView(r core.Room) (core.Args, error) {
 			phase = "idle"
 		}
 		s.mu.Unlock()
-	} else if outputs > 0 {
-		phase = "delivery_pending"
-	} else if inputs["queued"].(int64) > 0 {
-		phase = "queued"
+	} else {
+		if outputs > 0 {
+			phase = "delivery_pending"
+		}
+		if inputs["queued"].(int64) > 0 {
+			g.mu.Lock()
+			wait := g.configWait[r.Key]
+			g.mu.Unlock()
+			if wait != "" {
+				phase = wait
+			} else if outputs == 0 {
+				phase = "queued"
+			}
+		}
 	}
 	view := core.Args{"project": r.ProjectID, "state": state, "phase": phase, "background": background, "monitorPinned": pinned, "pendingOrUnconfirmed": total, "inputs": inputs, "approvals": approvals, "pendingOutputs": outputs}
 	project, _ := g.config.Project(r.ProjectID)
@@ -335,6 +345,9 @@ func (g *Gateway) management(cmd, arg string, r core.Room, actor string) (string
 		}
 		if phase == "termination_unconfirmed" {
 			text += "\n\n不会启动替代进程或切换会话；请维护者核实服务诊断与进程状态。"
+		}
+		if phase == "launch_identity" {
+			text += "\n\n" + launchWaitNotice
 		}
 		if phase == "suspended" {
 			text += "\n\n下条消息继续原会话，无需 /new。"

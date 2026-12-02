@@ -86,7 +86,7 @@ func (f *fixture) failDeliveryScenario(stage string, cause error) {
 	var s *slot
 	if f.g.mu.TryLock() {
 		s = f.g.slots[r.Key]
-		snapshot["closing"], snapshot["waiting"], snapshot["profileWait"] = f.g.closing, f.g.waiting[r.Key], f.g.profileWait[r.Key]
+		snapshot["closing"], snapshot["waiting"], snapshot["configWait"] = f.g.closing, f.g.waiting[r.Key], f.g.configWait[r.Key]
 		if wake := f.g.wakes[r.Key]; wake != nil {
 			snapshot["dispatch"] = core.Args{"running": wake.running, "dirty": wake.dirty}
 		} else {

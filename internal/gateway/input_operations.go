@@ -81,6 +81,13 @@ func (g *Gateway) cancelInput(ctx context.Context, r core.Room, id, actor string
 		return nil, err
 	}
 	g.clearImageTimer(r.Key)
+	if n, err := g.store.CountPending(r.Key); err == nil && n == 0 {
+		g.mu.Lock()
+		if g.configWait[r.Key] == "launch_identity" {
+			delete(g.configWait, r.Key)
+		}
+		g.mu.Unlock()
+	}
 	for _, v := range cancelled {
 		g.kickReceipt(v.MessageID)
 	}
@@ -97,7 +104,7 @@ func (g *Gateway) inputsView(ctx context.Context, r core.Room, actor string, asJ
 		return "", err
 	}
 	g.mu.Lock()
-	profileBlocked := g.profileWait[r.Key] != ""
+	blocked := g.configWait[r.Key]
 	waiting := g.waiting[r.Key]
 	g.mu.Unlock()
 	compacting, busy, starting := false, false, false
@@ -124,7 +131,9 @@ func (g *Gateway) inputsView(ctx context.Context, r core.Room, actor string, asJ
 			switch {
 			case !v.VerifiedPayload:
 				reason = "持久化输入绑定无法核实"
-			case profileBlocked:
+			case blocked == "launch_identity":
+				reason = phases["launch_identity"]
+			case blocked == "model_profile":
 				reason = "模型配置不可用，等待明确处理"
 			case compacting:
 				reason = "等待原生上下文整理完成"
