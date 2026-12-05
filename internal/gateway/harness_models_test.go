@@ -29,7 +29,10 @@ func (w *modelTestWorker) SelectNativeModel(_ context.Context, id string) error 
 }
 func modelFixture(t *testing.T, h string) (*fixture, chan *modelTestWorker) {
 	t.Helper()
-	f := newFixture(t, func(c *core.Config) { c.Projects[0].DefaultHarness = h })
+	f := newFixture(t, func(c *core.Config) {
+		c.Projects[0].DefaultHarness = h
+		c.Runtime.IdleMS = 60000
+	})
 	created := make(chan *modelTestWorker, 4)
 	start := f.g.factory
 	f.g.factory = func(ctx context.Context, r core.Room, s core.Session, ws core.Workspace, emit func(core.WorkerEvent)) (core.Worker, error) {
@@ -105,9 +108,10 @@ func TestNativeModelCommandUsesCurrentAccountAndIdleManager(t *testing.T) {
 			w.emit(core.WorkerEvent{Type: "activity", State: "idle", Background: &zero})
 			f.finish(w, d2, "tool done")
 			eventually(t, func() bool { return f.tr.receiptDone("toolturn") })
-			if s := f.g.getSlot(f.room().Key); s == nil || !f.g.reclaimable(s) {
-				t.Fatal("worker remained non-reclaimable after tool turn finished")
-			}
+			eventually(t, func() bool {
+				s := f.g.getSlot(f.room().Key)
+				return s != nil && f.g.reclaimable(s)
+			})
 			f.send(f.message("aftertool", "/model native-one", "owner"))
 			if model.changes != 2 || model.model != "native-one" {
 				t.Fatalf("model switch after tool turn failed: changes=%d model=%s", model.changes, model.model)
