@@ -18,24 +18,24 @@ import (
 	"github.com/sean2077/feishu-bot/internal/workspace"
 )
 
-const attachHelp = `Adopt the current local session (Claude Code or Antigravity) into a Feishu DM topic.
+const attachHelp = `Adopt the current local session (Claude Code, Codex or Antigravity) into a Feishu DM topic.
 
 Usage:
   feishu-bot attach [--config PATH] [--user OPEN_ID] [--title TEXT]
                     [--summary-file PATH|- | --from-transcript] [--native ID]
-                    [--holder-pid PID] [--harness claude|agy] [--cwd PATH]
+                    [--holder-pid PID] [--harness claude|agy|codex] [--cwd PATH]
                     [--transcript-path PATH] [--name NAME] [--quiet|-q] [--json]
 
 Defaults come from the running session environment:
-  --harness    auto-detected (CLAUDE_CODE_SESSION_ID -> claude; ANTIGRAVITY_CONVERSATION_ID -> agy)
-  --native     $CLAUDE_CODE_SESSION_ID or $ANTIGRAVITY_CONVERSATION_ID
-  --holder-pid $CLAUDE_PID (for claude) or Pane Registry / ancestor PID (for agy)
+  --harness    auto-detected (CLAUDE_CODE_SESSION_ID -> claude; ANTIGRAVITY_CONVERSATION_ID -> agy; CODEX_THREAD_ID -> codex)
+  --native     $CLAUDE_CODE_SESSION_ID, $ANTIGRAVITY_CONVERSATION_ID or $CODEX_THREAD_ID
+  --holder-pid $CLAUDE_PID (for claude) or Pane Registry / ancestor PID (for agy and codex)
   --config     $FEISHU_BOT_CONFIG, then ~/.feishu-bot/config.json
 
 For Claude Code, the working directory is read from the native transcript below
 the inherited Claude configuration directory, never from the shell's current
-directory. For Antigravity (agy), the topic uses live terminal relay only and
-does not take over in the gateway after the terminal exits. The gateway must
+directory. Enabled agy topics can resume after terminal release with a matching configuration.
+For Codex, drain the queue and explicitly attach --holder-pid 0 after closing the local thread. The gateway must
 already be running; this command never starts it.
 
 On Windows, Git Bash rewrites arguments that start with '/': set
@@ -200,22 +200,51 @@ func resolveHarness(explicit, explicitNative string) string {
 	if h := strings.ToLower(strings.TrimSpace(explicit)); h != "" {
 		return h
 	}
-	if strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID")) != "" {
-		return "claude"
-	}
-	if nativeID := strings.TrimSpace(explicitNative); nativeID != "" {
-		if strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")) == nativeID {
-			return "agy"
+	for _, h := range []string{"claude", "agy", "codex"} {
+		id := nativeIDFromEnv(h)
+		if id != "" && (explicitNative == "" || explicitNative == id) {
+			return h
 		}
-		return "claude"
-	}
-	if strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")) != "" {
-		return "agy"
 	}
 	return "claude"
 }
 
-type agySessionInfo struct {
+func nativeIDFromEnv(h string) string {
+	var key string
+	switch h {
+	case "claude":
+		key = "CLAUDE_CODE_SESSION_ID"
+	case "agy":
+		key = "ANTIGRAVITY_CONVERSATION_ID"
+	case "codex":
+		key = "CODEX_THREAD_ID"
+	}
+	return strings.TrimSpace(os.Getenv(key))
+}
+
+func terminalProfile(h string, holderKnown bool) string {
+	if h == "claude" || !holderKnown {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	dir, _, err := workspace.NativeProfile(h, home)
+	if err != nil {
+		return ""
+	}
+	if h == "agy" && os.Getenv("ANTIGRAVITY_APP_DATA_DIR") != "" {
+		dir = os.Getenv("ANTIGRAVITY_APP_DATA_DIR")
+	}
+	physical, err := workspace.PhysicalDirectory(dir)
+	if err != nil {
+		return ""
+	}
+	return physical
+}
+
+type terminalSessionInfo struct {
 	HolderPID      int
 	HolderStarted  int64
 	CWD            string
@@ -226,16 +255,16 @@ type agySessionInfo struct {
 	AgyBin         string
 }
 
-func resolveAgySessionInfo(nativeID string, o Options) (agySessionInfo, error) {
+func resolveTerminalInfo(harness, nativeID string, o Options) (terminalSessionInfo, error) {
 	expectedPID := 0
 	if o.AttachHolderSet {
 		expectedPID = o.AttachHolderPID
 	}
-	paneEntry, paneStarted, hasPane := native.FindLivePaneEntry("", "agy", nativeID, expectedPID, 0)
-	info := agySessionInfo{}
+	paneEntry, paneStarted, hasPane := native.FindLivePaneEntry("", harness, nativeID, expectedPID, 0)
+	info := terminalSessionInfo{}
 	if o.AttachHolderSet {
 		info.HolderPID = o.AttachHolderPID
-	} else if raw := strings.TrimSpace(os.Getenv("ANTIGRAVITY_PID")); raw != "" {
+	} else if raw := strings.TrimSpace(os.Getenv("ANTIGRAVITY_PID")); raw != "" && harness == "agy" {
 		pid, err := parseNonNegativePID(raw)
 		if err != nil {
 			return info, err
@@ -244,6 +273,8 @@ func resolveAgySessionInfo(nativeID string, o Options) (agySessionInfo, error) {
 	} else if hasPane && paneEntry.PID > 0 {
 		info.HolderPID = paneEntry.PID
 		info.HolderStarted = paneStarted
+	} else if harness == "codex" {
+		info.HolderPID = findAncestorPID("codex")
 	} else {
 		info.HolderPID = findAncestorPID("agy", "antigravity-cli")
 	}
@@ -270,6 +301,19 @@ func resolveAgySessionInfo(nativeID string, o Options) (agySessionInfo, error) {
 	if info.TranscriptPath == "" && hasPane {
 		info.TranscriptPath = strings.TrimSpace(paneEntry.TranscriptPath)
 	}
+	if harness == "codex" {
+		dir := terminalProfile(harness, true)
+		if tr, err := native.CodexTranscript(dir, nativeID, info.TranscriptPath); err == nil {
+			if o.AttachCWD != "" && !core.SamePath(o.AttachCWD, tr.CWD) {
+				return info, errors.New("working directory does not match the Codex session")
+			}
+			info.CWD = tr.CWD
+			info.TranscriptPath = tr.Path
+		} else if info.TranscriptPath != "" {
+			return info, err
+		}
+		return info, nil
+	}
 	info.LSAddress = strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS"))
 	if info.LSAddress == "" && hasPane {
 		info.LSAddress = strings.TrimSpace(paneEntry.Native.LSAddress)
@@ -291,7 +335,21 @@ func readTranscriptText(harness, configDir, nativeID, explicitPath string) (stri
 	path := strings.TrimSpace(explicitPath)
 	var text string
 	var err error
-	if harness == "agy" {
+	if harness == "codex" {
+		home, e := os.UserHomeDir()
+		if e != nil {
+			return "", e
+		}
+		profile, _, e := workspace.NativeProfile(harness, home)
+		if e != nil {
+			return "", e
+		}
+		tr, e := native.CodexTranscript(profile, nativeID, path)
+		if e != nil {
+			return "", e
+		}
+		text, err = native.LastCodexAssistantText(tr.Path)
+	} else if harness == "agy" {
 		if path == "" {
 			if entry, _, ok := native.FindLivePaneEntry("", "agy", nativeID, 0, 0); ok {
 				path = strings.TrimSpace(entry.TranscriptPath)
@@ -355,15 +413,11 @@ func runAttach(ctx context.Context, c core.Config, o Options, out io.Writer) err
 	harness := resolveHarness(o.Harness, o.AttachNative)
 	nativeID := strings.TrimSpace(o.AttachNative)
 	if nativeID == "" {
-		if harness == "agy" {
-			nativeID = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
-		} else {
-			nativeID = strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
-		}
+		nativeID = nativeIDFromEnv(harness)
 	}
 	if nativeID == "" {
-		if harness == "agy" {
-			return errors.New("not running inside Antigravity (agy); pass --native")
+		if harness != "claude" {
+			return fmt.Errorf("not running inside %s; pass --native", harness)
 		}
 		return errors.New("not running inside Claude Code; pass --native")
 	}
@@ -384,8 +438,8 @@ func runAttach(ctx context.Context, c core.Config, o Options, out io.Writer) err
 		agyCSRFToken    string
 		agyBin          string
 	)
-	if harness == "agy" {
-		info, infoErr := resolveAgySessionInfo(nativeID, o)
+	if harness != "claude" {
+		info, infoErr := resolveTerminalInfo(harness, nativeID, o)
 		if infoErr != nil {
 			return infoErr
 		}
@@ -481,6 +535,8 @@ func runAttach(ctx context.Context, c core.Config, o Options, out io.Writer) err
 		ConfigPath:      o.ConfigPath,
 		MessagingSocket: messagingSocket,
 		MessagingToken:  messagingToken,
+		ReleaseTerminal: harness == "codex" && o.AttachHolderSet && holderPID == 0,
+		NativeProfile:   terminalProfile(harness, holderPID > 0 || o.AttachHolderSet),
 		AgyLSAddress:    agyLSAddress,
 		AgyCSRFToken:    agyCSRFToken,
 		AgyBin:          agyBin,

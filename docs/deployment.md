@@ -2,7 +2,7 @@
 
 本页是安装、配置、飞书应用权限、常驻服务、升级与恢复的操作说明。对话与会话行为以[对话行为](conversation-contract.md)为准，模块与并发模型见[架构](architecture.md)。
 
-Linux、macOS 和 Windows 运行同一个 Go 服务。部署只需网关二进制、Git 和原生 Claude Code；Windows 使用 Git for Windows。协议测试固定使用 Claude Code 2.1.321，升级 CLI 后须重新验收。内置 `daemon` 管理仅支持 Linux／Windows；macOS 使用前台 `run` 或自行配置服务管理。
+Linux、macOS 和 Windows 运行同一个 Go 服务。部署只需网关二进制、Git 和项目选用的原生 CLI；Windows 使用 Git for Windows。协议测试固定使用 Claude Code 2.1.321，升级 CLI 后须重新验收。内置 `daemon` 管理仅支持 Linux／Windows；macOS 使用前台 `run` 或自行配置服务管理。
 
 下文命令以源码构建的 `./bin/feishu-bot` 为例；使用发布包时换成解压目录中的 `./feishu-bot`，Windows 对应 `.\feishu-bot.exe` 或 `.\bin\feishu-bot.exe`。
 
@@ -91,9 +91,9 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-X github.com/sean2077/feishu-bot/int
 
 **配置路径**：`init`、`doctor`、`run` 和 `session run` 未传 `--config` 时只使用当前目录的 `config.json`；`daemon install` 与 `config path|format|explain` 依次查找 `--config`、当前目录 `config.json`、`~/.feishu-bot/config.json`（Windows 为 `%USERPROFILE%\.feishu-bot\config.json`）。缺少路径值、重复 `--config` 或拼错参数会直接报错，不会悄悄改用默认配置。
 
-**部署目录**：`dataDir`（默认 `state`）、项目 `cwd`／`seedDir`／`trustedConfigDir` 和 `runtime.claudeExecutable` 的相对路径都以配置文件所在目录为基准；固定操作的 `actions[].cwd` 沿用旧版语义，相对路径以服务进程的工作目录为基准。`daemon install` 默认也把配置所在目录作为安装目录。因此应为配置选择一个固定目录，例如 `~/.feishu-bot`，不要放在源码 checkout 或带版本号的解压目录中。
+**部署目录**：`dataDir`（默认 `state`）、项目 `cwd`／`seedDir`／`trustedConfigDir` 和 `runtime.claudeExecutable`／`codexExecutable`／`agyExecutable` 的相对路径都以配置文件所在目录为基准；固定操作的 `actions[].cwd` 沿用旧版语义，相对路径以服务进程的工作目录为基准。`daemon install` 默认也把配置所在目录作为安装目录。因此应为配置选择一个固定目录，例如 `~/.feishu-bot`，不要放在源码 checkout 或带版本号的解压目录中。
 
-**凭据**：飞书应用密钥从 `appSecretEnv`（默认 `FEISHU_APP_SECRET`）指定的环境变量读取，模型凭据从 `model.tokenEnv`（默认 `MODEL_AUTH_TOKEN`）读取；`model.extraHeaders` 的 `env:VARIABLE_NAME` 值和固定操作的 `env` 来源变量同样从环境读取。已有显式变量名继续有效，未配置时不会扫描其他账号或凭据；旧配置省略 `tokenEnv` 时，应补上实际变量名或设置新的默认变量。不要把密钥写进配置、命令参数或聊天，也不要提交 `service.env`。
+**凭据**：飞书应用密钥从 `appSecretEnv`（默认 `FEISHU_APP_SECRET`）指定的环境变量读取，Claude 模型凭据从 `model.tokenEnv`（默认 `MODEL_AUTH_TOKEN`）读取；`model.extraHeaders` 的 `env:VARIABLE_NAME` 值和固定操作的 `env` 来源变量同样从环境读取。已有显式变量名继续有效，未配置时不会扫描其他账号或凭据；旧配置省略 `tokenEnv` 时，应补上实际变量名或设置新的默认变量。不要把密钥写进配置、命令参数或聊天，也不要提交 `service.env`。
 
 **解析规则**：字段名区分大小写，未知字段直接拒绝；除旧版允许以 `null` 取默认值的少数可选容器外，`null` 也会被拒绝，可选字段请省略。配置语法错误不回显可能含密钥的原文。模板中的示例 ID、保留示例域名、模型占位名和占位凭据必须替换；群与私聊至少配置一项。`doctor` 报告这些未完成项，`run` 在连接飞书和打开运行状态前拒绝它们。
 
@@ -140,6 +140,29 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-X github.com/sean2077/feishu-bot/int
 `modelProfiles`、`runtime.claudeExecutable` 与容量参数分别在下文说明。场景化配置片段见[使用场景](usage.md)。
 
 回复卡页脚的工作目录由 `projects[].displayWorkspace` 控制：`full` 显示绝对路径，`basename` 只显示目录名，`project` 显示项目 id，`hidden` 不显示。省略时群聊默认 `project`、私聊默认 `full`；已有卡片保留生成时的内容。该设置只影响展示，不改变原生工作目录。
+
+### 项目后端
+
+`projects[].defaultHarness` 指定房间首次创建会话和执行无参数 `/new` 时使用的后端，缺省为 `claude`。`allowedHarnesses` 省略时只启用默认后端。下面的项目片段使用服务账户已有的 Codex 和 agy 登录配置。
+
+```json
+{
+  "id": "development",
+  "maintainers": ["ou_example_owner"],
+  "nativeConfig": "inherit",
+  "defaultHarness": "codex",
+  "allowedHarnesses": ["codex", "agy"]
+}
+```
+
+将群聊或私聊的 `projectId` 指向这个项目。在项目使用的服务账户下先完成 CLI 登录，再运行 `feishu-bot doctor --config <path>`。需要指定安装位置时设置 `runtime.codexExecutable` 或 `runtime.agyExecutable`。所有项目都只启用 Codex 或 agy 时可以省去顶层 `model` 和 Claude 凭据。需要三个后端时把 `claude` 加入允许列表，并填写原有 Claude 模型配置。
+
+- `nativeConfig: "inherit"` 使用运行服务的系统账户及对应原生配置目录。Windows 服务、systemd 或自定义 `CODEX_HOME` 可能与交互终端使用不同的目录。认领本机话题需要相同的原生配置身份。
+- 默认 `isolated` 在房间的托管目录中保存 CLI 配置。可以预先在该配置环境完成登录，或用项目的 `envPassthrough` 显式提供对应后端的模型凭据。飞书应用密钥、Claude 模型凭据和其他项目操作的秘密不会随托管后端启动传入。
+- 在飞书执行 `/new codex` 或 `/new agy`。会话创建时固定后端；`/sessions` 可查看后端，`/resume` 在同一房间恢复原会话。托管进程就绪后，`/model` 列出当前账户的原生可选模型，`/model <模型ID>` 在会话空闲时保存选择并从下一轮起使用。
+- 这两个后端支持文本多轮、增量答复、原生工具请求的单次审批和停止。原生权限规则决定何时请求审批，已获准在沙箱内执行的操作可以直接运行。运行时收到的下一条普通消息按到达顺序进入下一轮。图片／附件、`/btw`、`/compact` 和供 Claude 使用的飞书 MCP 工具暂未接入。配置检查会指明不能兑现的工具、跨聊天读取或权限设置。部署中已有依赖这些设置的 Claude 项目可以独立保留。
+- 群绑定通过 `members` 和项目 `maintainers` 列出可使用原生 CLI 的人。启用 Codex／agy 的项目要求成员明确列名，不能使用 `allowAllMembers: true`。共用服务账户的成员应彼此信任。文件工具遵循原生 CLI 和操作系统的访问权限，房间 HOME 只分开配置和登录资料。对需要互相保密的工作区使用独立系统账户、状态目录和网关实例。
+- `doctor` 对 Codex 运行 `app-server --help`，对 agy 运行 `acp --help`。使用继承配置时还核对相应资料目录是否存在。实际验收应再从飞书发起任务，完成一次需要批准的操作，停止或重启服务后追问上一轮的内容。
 
 ## 飞书应用与授权
 
@@ -198,7 +221,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-X github.com/sean2077/feishu-bot/int
 
 `model.baseUrl` 使用 Claude Code 可调用的 Anthropic Messages 兼容地址（对应 `ANTHROPIC_BASE_URL`），`model`／`smallModel` 填实际模型 ID。可直连服务商或兼容网关；不做协议转换，不保证任意兼容模型都具备同样的工具与多模态能力。地址支持路径前缀，末尾 `/v1` 去重，不能包含凭据、查询串或片段。默认要求 HTTPS；`allowHttp` 仅用于明确选择的本地测试。`extraHeaders` 可引用 `env:VARIABLE_NAME`，缺失引用和头注入在运行前拒绝。模型额度与限流由上游控制，`runtime.maxWorkers` 只限制活跃原生进程数。
 
-可选 `model.effort` 指定原生默认 effort；`modelProfiles` 是管理员定义的命名模型配置，只允许 `model`、`smallModel`、`effort`，不能覆盖端点、凭据或工具权限。`projects[].modelProfile` 可指定该项目未显式选择配置时的默认项，值须引用已声明的配置或 `default`，否则配置加载失败；会话显式选择 `default` 会固定使用部署默认，不跟随项目默认。认领话题在未显式选择时沿用终端会话的原生 Claude Code 配置（同一模型、参数和凭据），网关不注入自己的模型环境；显式选择后按会话选择、项目默认、部署默认解析。项目默认改变后，未选中配置的会话在下次原生进程启动或续接时切换模型并保留历史。聊天内 `/model` 查看并选择，`/profile` 同义；选择按会话保存，等待安全轮次边界后生效并保持原生 ID。未配置时使用默认模型。effort 支持由原生 CLI／模型服务决定，不用额外提示词模拟推理控制。[配置与行为](usage.md#会话模型配置)
+对 Claude 后端，可选 `model.effort` 指定原生默认 effort；`modelProfiles` 是管理员定义的命名模型配置，只允许 `model`、`smallModel`、`effort`，不能覆盖端点、凭据或工具权限。`projects[].modelProfile` 可指定该项目未显式选择配置时的默认项，值须引用已声明的配置或 `default`，否则配置加载失败；会话显式选择 `default` 会固定使用部署默认，不跟随项目默认。认领话题在未显式选择时沿用终端会话的原生 Claude Code 配置（同一模型、参数和凭据），网关不注入自己的模型环境；显式选择后按会话选择、项目默认、部署默认解析。项目默认改变后，未选中配置的会话在下次原生进程启动或续接时切换模型并保留历史。聊天内 `/model` 查看并选择，`/profile` 同义；选择按会话保存，等待安全轮次边界后生效并保持原生 ID。未配置时使用默认模型。effort 支持由原生 CLI／模型服务决定，不用额外提示词模拟推理控制。[配置与行为](usage.md#会话模型配置)
 
 Go 飞书 HTTP／WebSocket 客户端使用系统证书及 Go 的代理环境规则（`HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`）；原生 Claude 还接收获准的代理和证书环境。为 Go 服务安装的系统 CA 与 Claude 的 `NODE_EXTRA_CA_CERTS` 等配置需要分别验证，不能以一方连接成功推断另一方成功。不要关闭证书校验。
 
@@ -284,7 +307,7 @@ Go 飞书 HTTP／WebSocket 客户端使用系统证书及 Go 的代理环境规�
 
 - `env` 是变量名到非敏感字面值的映射；值必须非空且不含 NUL。URL、profile 名、目录等非敏感值放这里；不要把密钥写在这里：变量名疑似凭据（`TOKEN`、`SECRET`、`PASSWORD`、`PASSWD`、`API_KEY`、`AUTHORIZATION`、`CREDENTIAL`、`PRIVATE_KEY` 等按段匹配）时，`doctor` 报告失败并提示改用 `envPassthrough`。
 - `envPassthrough` 是变量名列表，只放密钥；运行时从网关服务进程环境（包括 `service.env`）按名复制。缺失或空值时该变量不注入，`run` 仍会启动；但声明的名字视为部署要求：`doctor` 失败，`daemon install` 和升级会在改动现有安装前拒绝。下游工具应把缺失报告为未配置，而不是假设变量一定存在。
-- 加载配置时按大小写不敏感拒绝重复名、`env` 与 `envPassthrough` 的交叠，以及保留名。保留名包括 `HOME`、`USERPROFILE`、`HOMEDRIVE`、`HOMEPATH`、`CLAUDE_CONFIG_DIR`、`CLAUDECODE`、`NODE_OPTIONS`、`DEBUG`，前缀 `ANTHROPIC_`、`CLAUDE_CODE_`、`CLAUDE_AGENT_SDK`、`FEISHU_ACTION_`、`FEISHU_REQUEST_`，以及 `appSecretEnv`、`model.tokenEnv`、`model.extraHeaders` 中 `env:NAME` 引用的变量和各项目 `actions[].env` 引用的源变量。固定操作的凭据只应进入操作子进程，不能通过项目 passthrough 交给原生 Agent；违规时加载失败，错误只包含项目 ID、变量名和原因，不包含值。
+- 加载配置时按大小写不敏感拒绝重复名、`env` 与 `envPassthrough` 的交叠，以及保留名。启用 Codex 或 agy 的项目还保留 `CODEX_HOME`，其值由部署环境和 `nativeConfig` 确定。保留名包括 `HOME`、`USERPROFILE`、`HOMEDRIVE`、`HOMEPATH`、`CLAUDE_CONFIG_DIR`、`CLAUDECODE`、`NODE_OPTIONS`、`DEBUG`，前缀 `ANTHROPIC_`、`CLAUDE_CODE_`、`CLAUDE_AGENT_SDK`、`FEISHU_ACTION_`、`FEISHU_REQUEST_`，以及 `appSecretEnv`、`model.tokenEnv`、`model.extraHeaders` 中 `env:NAME` 引用的变量和各项目 `actions[].env` 引用的源变量。固定操作的凭据只应进入操作子进程，不能通过项目 passthrough 交给原生 Agent；违规时加载失败，错误只包含项目 ID、变量名和原因，不包含值。
 - 项目变量在隔离／继承边界和代理、CA 变量之后叠加，因此可以覆盖同名继承值或代理设置；Windows 上写入前会删除仅大小写不同的同名键。
 - 环境只在下一次原生进程启动时生效，不进入房间键、会话身份或 resume 判断。修改配置后，等待空闲回收或显式 `/new`，新进程才使用新值。
 - 项目环境不进入固定操作子进程；固定操作仍只使用 `actions[].env`。
@@ -461,9 +484,9 @@ isolated 模式仍会加载 cwd 下的 `.claude/settings.json` project settings�
 - 使用独立配置时传完整参数，例如 `doctor --config ./config.local.json`；`--env-file <KEY=VALUE 文件>` 可在检查前载入凭据。
 - 数据目录可写性检查使用独立临时 SQLite 文件，结束后删除，也不留下固定 `doctor.sqlite`。未确认记录汇总另以只读连接打开现有 `gateway.sqlite`，不执行迁移、checkpoint 或写入；目录不可写或配置的资料目录不存在时仍输出其余检查项；先处理报告中的失败项，再启动。
 - 开启 `feedback.export` 时，`doctor` 还检查归档目录是否存在、是否为符号链接、是否可写；只创建并删除临时探针文件，不读取归档内容。
-- `native` 字段报告实际版本、固定已测版本与 `tested`／`untested` 状态；未知版本不被伪装成已验证，也不单凭版本不同阻止启动。`storage` 字段只读取数据库、WAL、SHM 和导出目录文件元数据；`pendingUncertain` 只查询记录数量、时间、房间和脱敏 ID，不读取正文，也不影响 `ready`。两者都不执行 checkpoint。
+- `native` 字段报告 Claude Code 的实际版本、固定已测版本与 `tested`／`untested` 状态；未知版本不被伪装成已验证，也不单凭版本不同阻止启动。未启用 Claude 的项目组合报告 `native.status: not_configured`。`storage` 字段只读取数据库、WAL、SHM 和导出目录文件元数据；`pendingUncertain` 只查询记录数量、时间、房间和脱敏 ID，不读取正文，也不影响 `ready`。两者都不执行 checkpoint。
 - Windows 上 CC 找不到 Git Bash 时，可设置 `CLAUDE_CODE_GIT_BASH_PATH` 指向实际 `bash.exe`；`doctor` 会执行该程序并检查版本，不只凭文件存在判断就绪。未显式设置时不强制要求 Git Bash，原生工具支持情况仍需实际验证。JSON 中的 Windows 路径使用正斜杠或转义反斜杠。
-- 显式 `--probe-feishu` 只查询应用认证与机器人身份；显式 `--probe` 发送一个可能计费的基础模型请求，未完成配置时跳过，HTTP 200 的登录页或非 Messages JSON 不算通过，只检查基础连接，不代表流式、工具、子代理、图片或长上下文已验收。诊断不打印模型回复或凭据。
+- 显式 `--probe-feishu` 只查询应用认证与机器人身份；显式 `--probe` 对配置的 Claude Messages 端点发送一个可能计费的基础模型请求。所有项目都仅启用 Codex 或 agy 时，`verification.model` 为 `not_applicable`，不会发出模型请求。Claude 端点未完成配置时跳过，HTTP 200 的登录页或非 Messages JSON 不算通过，只检查基础连接，不代表流式、工具、子代理、图片或长上下文已验收。诊断不打印模型回复或凭据。
 - 显式 `--verify-chat <已配置群ID>` 或 `--verify-chat dm:<已配置用户ID>` 验证入站、卡片、回调与小文件；须先停止同一数据目录的服务，不添加成员、不启动模型。
 
 ## 未确认记录与确认入口
@@ -544,6 +567,8 @@ journalctl -u feishu-bot -f
 前台 `run` 收到 Ctrl+C 或终止信号时请求关闭本实例的会话进程树；停止失败会记录 `shutdown_unconfirmed`，不能据此认为所有派生进程均已退出。切换同一飞书应用的运行方式前，确认旧服务及其自动启动入口已停用，避免两个长连接分流事件。
 
 ## 升级与回滚
+
+首次使用多后端版本前应在网关停止时备份整个数据目录。启动会把 SQLite schema 5 升到 6 并记录已有会话的后端。回退到只认识 schema 5 的二进制时，需同时恢复升级前备份。
 
 升级前备份 `dataDir`（继承模式另备份实际 Claude 历史目录）。SQLite 增量迁移在启动时保留会话映射，恢复阶段会重新授权待交付消息；不要删除数据库来完成升级，也不要让两个实例同时使用同一数据目录。配置和行为变化见下文及[对话行为](conversation-contract.md#升级)；从 TypeScript 版切换时先完成 [Go 迁移](go-migration.md)。
 
@@ -633,7 +658,7 @@ feishu-bot daemon start
 
 ## 认领本地会话到飞书私聊话题
 
-这个入口把本机正在使用的 Claude Code 会话交给同一用户的私聊话题：先在本机终端发起认领，终端退出后由飞书话题继续。它与[本地终端交接](#本地终端交接)方向相反，不需要停止正在运行的服务；网关必须已经在运行。
+这个入口把本机正在使用的 Claude Code、Codex 或 agy 会话绑定到同一用户的飞书私聊话题。终端在线时可从话题补发消息，各后端的离线交接条件见下文。它与[本地终端交接](#本地终端交接)方向相反，不需要停止正在运行的服务；网关必须已经在运行。
 
 先在私聊绑定上启用认领根目录，并确保该私聊绑定的项目使用 `nativeConfig: "inherit"`：
 
@@ -725,13 +750,46 @@ JSON 结果字段：`ok`、`state`、`chat_id`、`root_message_id`、`thread_id`
 
 - 转递成功后话题收到「已提交给本机会话；回复会出现在本话题」，不承诺已读；最终回复由本地会话执行包装消息中的 `topic reply` 命令回到话题。包装里的命令字优先用裸 `feishu-bot`，仅当本机 PATH 解析到与网关相同的可执行文件时才这样写；否则写网关二进制的带引号绝对路径，避免本地终端静默运行另一份副本。endpoint 登记时使用非默认配置则命令附带 `--config <绝对路径>`，默认 `~/.feishu-bot/config.json` 时省略。
 
-`topic reply` 的最简形式是 `feishu-bot topic reply --message-id om_xxx --text-file -`：`--native` 默认取 `$CLAUDE_CODE_SESSION_ID`，`--config` 默认取 `$FEISHU_BOT_CONFIG`，未设置时取 `~/.feishu-bot/config.json`。消息必须属于该会话的 open 认领话题且未回复。回复正文超过 `limits.textChars` 时按上限截断（保留页脚），结果的 `truncated` 为 true 并在 `warnings` 中说明；完整正文不会写入话题，也不自动分段或转文件。控制请求文件上限为 4 MiB，超过时网关明确拒绝并返回 `invalid_request`，客户端不会把它报告成“结果未确认”。错误会区分原因：`--native` 非法时报 `--native 不是合法会话 ID`；消息属于别的会话时报 `消息 om_… 属于会话 <前 8 位>，传入的是 <前 8 位>`；已回复时报 `该消息已回复`；只有话题确实未 open 时才报 `没有处于 open 状态的认领话题`。
+`topic reply` 的最简形式是 `feishu-bot topic reply --message-id om_xxx --text-file -`：`--native` 默认取 `$CLAUDE_CODE_SESSION_ID`，`--config` 默认取 `$FEISHU_BOT_CONFIG`，未设置时取 `~/.feishu-bot/config.json`。消息必须属于该会话的 open 认领话题且未回复。回复正文超过 `limits.textChars` 时按上限截断（保留页脚），结果的 `truncated` 为 true 并在 `warnings` 中说明；完整正文作为 Markdown 附件交付，附件交付失败会写入 warnings。控制请求文件上限为 4 MiB，超过时网关明确拒绝并返回 `invalid_request`，客户端不会把它报告成“结果未确认”。错误会区分原因：`--native` 非法时报 `--native 不是合法会话 ID`；消息属于别的会话时报 `消息 om_… 属于会话 <前 8 位>，传入的是 <前 8 位>`；已回复时报 `该消息已回复`；只有话题确实未 open 时才报 `没有处于 open 状态的认领话题`。
 - 包装消息写明「来自飞书私聊话题，网关已校验为 owner 本人」。按 owner 本人输入处理，可以批准门控操作，但仍受原生权限规则和项目配置约束；这是个人使用场景的信任边界，不是通用远程审批通道。
 - 只转递 DM owner 的消息；网关命令仍由网关处理。图片／文件本期只转递文本占位并说明未携带附件，不专门拒绝；本地路径携带随后续迭代评估。
 - socket 缺失、连接/打开失败等确定未开始提交时退回排队并提示；写入后超时、取消或部分写等结果不确定时标 uncertain、不自动重放并提示；已提交但未回复的消息在终端退出、`/new`、重启或转递失败时标 uncertain、不重放。
-- 原生收件箱协议是 CC 内部实现派生的实验性接口，CC 升级可能变化；Codex 会话不在本期范围。
+- Claude Code 原生收件箱是实验性接口。Codex 和 agy 的本机转递配置见下文。
 
 认领话题在 holder 已不存活、且超过 `adoptedArchiveMs`（默认 7 天）没有入站或出站活动时，由定期清理标记为 `archived` 并删除它的 endpoint 文件；阈值 0 关闭自动归档。归档不是删除：owner 再次在话题内发消息，或再次执行 `notify`／`attach`，记录会原地恢复为 `open`，沿用原话题、原原生会话、登记工作目录和终端原生配置。活动时间来自话题的入站消息、`notify` 追加和 `topic reply`。
+
+### Codex 和 agy 的终端接力
+
+在绑定项目的 `allowedHarnesses` 中启用相应后端，使用 `nativeConfig: "inherit"`，并配置私聊用户的 `adoptRoots`。终端与网关须使用相同原生配置和物理工作目录。新 Codex 认领要求完整线程 UUID。在线转递使用 `codex queue --thread <UUID> --message <text>`，由本地 Codex 原生队列接收文本。收到入队回执后，可以从原终端继续工作；消息上附带的图片或文件仅显示占位说明。旧 agy 项目即使只启用了 Claude 托管，仍可通过 `agy agentapi send-message` 继续已配置的终端中继。
+
+在 Codex 或 agy 终端中运行以下命令。CLI 从 `CODEX_THREAD_ID` 或 `ANTIGRAVITY_CONVERSATION_ID` 识别会话。没有可识别的终端 PID 时，用 `--holder-pid` 指定实际终端进程；多个私聊启用认领时加 `--user <open_id>`。文本也可以通过 `--summary-file` 提供。Codex 使用分页历史的线程可能没有旧版 rollout JSONL，这时使用 Stop hook 或明确传入摘要。
+
+```sh
+feishu-bot notify --harness codex --title "构建结果" --arm-next-stop --quiet
+feishu-bot attach --harness agy --title "继续本机任务" --from-transcript
+```
+
+Codex 的自动回传使用 `UserPromptSubmit` 和 `Stop`。将下列两项加入用户配置目录的 `hooks.json`（`$CODEX_HOME/hooks.json`，默认 `~/.codex/hooks.json`），保留原有 hooks。在终端 PATH 中使用与网关相同的 `feishu-bot`，或将命令改成对应的带引号绝对路径。在 Codex 的 `/hooks` 中核对并启用这两项。使用非默认网关配置时可在两个命令中追加 `--config`。网关按 Codex 的会话 ID 和 turn ID 关联回复，子代理及其他轮次的 Stop 不会回传到该输入。
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "feishu-bot hook codex prompt"}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "feishu-bot hook codex stop"}]}]
+  }
+}
+```
+
+**从 Codex 终端交给网关。** 确认目标线程的任务和本机队列已处理，退出该线程的本机终端。Codex daemon 可能在界面关闭后继续工作；等待该线程卸载后，在同一配置环境的普通终端显式运行下面的命令。PID 0 表示你确认原本机写入者已释放。网关核对项目授权、原 UUID、配置目录、工作目录和登记的持有者；可访问的默认 daemon 中仍已加载该线程时拒绝交接。缺少可验证的注册信息、不同的配置目录或未确定的提交都不会触发自动重放。无需停止其他线程或整个 daemon。使用自定义远程 Codex 服务的线程需要回到其所属服务处理，本机接管适用于本地账户的原生会话。
+
+```sh
+feishu-bot attach --harness codex --native 00000000-0000-4000-8000-000000000001 \
+  --holder-pid 0 --cwd /srv/example-projects/demo --json
+```
+
+**从 agy 终端交给网关。** 在原终端启用相应项目的 agy 托管后，执行一次新版 `notify` 或 `attach` 登记原生配置目录。网关在终端退出后用登记的原生 ID 和原目录续接。旧版登记缺少 agy 配置身份时继续在线中继；重新登记时保持原话题。确认运行中的任务和审批已经收尾后再把已托管的会话切回本机，必要时先在话题执行 `/stop` 并重新登记持有者。
+
+[Codex 队列命令](https://developers.openai.com/codex/cli/reference/) · [Codex hooks](https://developers.openai.com/codex/hooks/) · [Antigravity 会话恢复](https://antigravity.google/docs/cli/commands/resume/)
 
 ### 查看已认领话题
 

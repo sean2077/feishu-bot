@@ -1,4 +1,4 @@
-// Package gateway connects authorized chat inputs to reusable native Claude Code
+// Package gateway connects authorized chat inputs to reusable native agent
 // sessions. SQLite, rather than a second task scheduler, owns delivery state.
 package gateway
 
@@ -216,7 +216,7 @@ func New(c core.Config, st *store.Store, tr core.Transport, factory core.WorkerF
 	g := &Gateway{config: c, store: st, transport: tr, factory: factory, logger: log, ctx: ctx, cancel: cancel,
 		actions: map[string]*actionExecution{}, actionRunner: runActionCommand, slots: map[string]*slot{}, rates: map[string][]int64{}, waiting: map[string]bool{}, configWait: map[string]string{}, launchFailure: map[string]map[string]bool{}, wakes: map[string]*dispatchWake{}, imageTimers: map[string]imageWake{}, outActive: map[string]bool{}, outCursor: map[string]outputCursor{}, stopBlocked: map[string]bool{}, identityLost: map[string]bool{}, stopHeld: map[string]int{}, receiptActive: map[string]*dispatchWake{}, approvals: map[string]*approval{}, otherBotRounds: map[string]otherBotRound{}, adoptNotice: map[string]bool{}, discoverCache: map[string]holderDiscovery{}, adoptEndpoints: map[string]adoptEndpoint{}, retryConfirm: map[string]int64{}, exportFailures: map[string]string{}}
 	g.adoptSender = native.SendInbox
-	g.agySender = native.SendAgy
+	g.agySender = native.NewAgySender(c)
 	g.exeLookup = exec.LookPath
 	if exe, err := os.Executable(); err == nil {
 		g.selfExe = exe
@@ -596,7 +596,22 @@ func (g *Gateway) Message(ctx context.Context, original core.Message) error {
 		}
 	}
 	if room.AdoptedState == store.AdoptedOpen && room.DMUser != "" {
-		if g.handleAgyUnrelayed(room, m) {
+		if g.handleTerminalUnrelayed(room, m) {
+			return nil
+		}
+	}
+	if cmd == "/btw" || cmd == "/ps" || cmd == "/compact" || len(m.Resources) != 0 || otherBot(m) {
+		h, err := g.roomHarness(room)
+		if err != nil {
+			return err
+		}
+		if issue := harnessInputIssue(h, m, cmd); issue != "" {
+			if _, err := g.store.Insert(room.Key, m, "cancelled"); err != nil {
+				return err
+			}
+			if !otherBot(m) {
+				g.notify(room, issue, &m)
+			}
 			return nil
 		}
 	}
@@ -670,7 +685,7 @@ func (g *Gateway) Message(ctx context.Context, original core.Message) error {
 			g.audit(room.Key, "idle_new_session", core.Args{"previous": previous, "idleMs": room.IdleNewSessionMS})
 		}
 	}
-	session, err := g.store.Session(room.Key)
+	session, err := g.store.SessionForHarness(room.Key, g.defaultHarness(room))
 	if err != nil {
 		return err
 	}
@@ -881,18 +896,24 @@ func (g *Gateway) kick(r core.Room) {
 				g.audit(r.Key, "dispatch_failed", core.Args{"error": core.Redact(err.Error(), g.secrets), "phase": failurePhase(err), "reason": failureReasonOf(err)})
 				var failure *launchFailure
 				repeated := errors.As(err, &failure) && failure.notified
-				if errors.Is(err, config.ErrModelProfileUnavailable) {
+				if errors.Is(err, config.ErrModelProfileUnavailable) || errors.Is(err, errHarnessDisabled) {
 					// The saved session or requested profile no longer exists.
 					// Keep the input without a silent model switch, but stop the
 					// 30-second sweep from re-dispatching and re-notifying. /model,
 					// /new or /resume clears the block after a deliberate change.
 					g.mu.Lock()
 					first := g.configWait[r.Key] == ""
-					g.configWait[r.Key] = "model_profile"
+					reason := "model_profile"
+					notice := "已保存的模型配置不可用；输入已保存，不会自动换模型。请用 /model 选择可用配置或 default，或恢复管理员配置。"
+					if errors.Is(err, errHarnessDisabled) {
+						reason = "harness_disabled"
+						notice = "原会话的后端在本项目中已禁用，输入已保存。请恢复项目配置后重启服务，或用 /new、/resume 选择项目已启用的会话。"
+					}
+					g.configWait[r.Key] = reason
 					delete(g.wakes, r.Key)
 					g.mu.Unlock()
 					if first {
-						g.notify(r, "已保存的模型配置不可用；输入已保存，不会自动换模型。请用 /model 选择可用配置或 default，或恢复管理员配置。", nil)
+						g.notify(r, notice, nil)
 					}
 					return
 				}
@@ -913,7 +934,7 @@ func (g *Gateway) kick(r core.Room) {
 }
 func (g *Gateway) clearProfileWait(key string) {
 	g.mu.Lock()
-	if g.configWait[key] == "model_profile" {
+	if g.configWait[key] == "model_profile" || g.configWait[key] == "harness_disabled" {
 		delete(g.configWait, key)
 	}
 	delete(g.launchFailure, key)
@@ -1064,14 +1085,17 @@ func (g *Gateway) reserve(r core.Room) (*slot, error) {
 	if !g.admitWorker(r, slots) {
 		return nil, nil
 	}
-	ss, e := g.store.Session(r.Key)
+	ss, e := g.store.SessionForHarness(r.Key, g.defaultHarness(r))
 	if e != nil {
+		return nil, e
+	}
+	if e = g.checkHarness(r, ss.Harness, false); e != nil {
 		return nil, e
 	}
 	if e = g.sessionProfile(&ss); e != nil {
 		return nil, e
 	}
-	if g.adoptedNativeModel(r, ss.ID, ss.Profile) {
+	if ss.Harness == "claude" && g.adoptedNativeModel(r, ss.ID, ss.Profile) {
 		ss.NativeModel = true
 		if record, found, recordErr := g.store.AdoptedTopicByRoom(r.Key); recordErr == nil && found {
 			ss.NativeSettings, ss.NativeEffort, ss.NativeModelArg = record.SettingsPath, record.Effort, record.ModelArg
@@ -1386,7 +1410,7 @@ func (g *Gateway) dispatch(r core.Room) (err error) {
 			continue
 		}
 		s.mu.Lock()
-		blocked := s.compacting != "" || (d.Command != nil && (s.busy || len(s.deliveries) > 0 || s.activeRequests > 0))
+		blocked := (usesTurnProtocol(s.session.Harness) && len(s.deliveries) != 0) || s.compacting != "" || (d.Command != nil && (s.busy || len(s.deliveries) > 0 || s.activeRequests > 0))
 		s.mu.Unlock()
 		if blocked || (d.Command != nil && g.approvalCount(s.session.ID) > 0) {
 			return nil
@@ -1404,7 +1428,23 @@ func (g *Gateway) dispatch(r core.Room) (err error) {
 			return nil
 		}
 		handedOff := false
-		err = g.prepareInputs(s, r, members)
+		err = nil
+		for _, member := range members {
+			cmd := ""
+			if member.Command != nil {
+				cmd = "/" + member.Command.Name
+			}
+			if member.SupplementTo != "" {
+				cmd = "/btw"
+			}
+			if issue := harnessInputIssue(s.session.Harness, member.Message, cmd); issue != "" {
+				err = errors.New(issue)
+				break
+			}
+		}
+		if err == nil {
+			err = g.prepareInputs(s, r, members)
+		}
 		if err == nil {
 			err = g.store.Transaction(s.ctx, func(tx *sql.Tx) error {
 				for _, m := range members {

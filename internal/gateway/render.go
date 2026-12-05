@@ -30,6 +30,7 @@ type render struct {
 	g       *Gateway
 	room    core.Room
 	session string
+	harness string
 	// cardTitle is resolved once per render: the bot name plus the session
 	// label at the time the turn started, so streaming updates stay stable and
 	// do not query the store every flush.
@@ -64,8 +65,10 @@ type render struct {
 }
 
 func newRender(g *Gateway, s *slot, anchor *core.Delivery) *render {
-	r := &render{g: g, room: s.room, session: s.session.ID, cardTitle: g.replyCardTitle(s.room, s.session.ID), ctx: s.ctx, blocks: map[string]*renderBlock{}, thinking: map[string]string{}, status: "处理中", deliveryID: "preview:" + core.NewID(), started: time.Now().UnixMilli(), details: replyDetails{Model: g.config.Model.Model, ProjectPath: g.workspaceLabel(s.room, s.room.ProjectID, s.workspace.Work), ThinkingIconKey: g.thinkingIcon()}}
-	if model, ok := g.adoptedTranscriptModel(s.room, s.session.ID, s.session.Profile); ok {
+	r := &render{g: g, room: s.room, session: s.session.ID, harness: s.session.Harness, cardTitle: g.replyCardTitle(s.room, s.session.ID), ctx: s.ctx, blocks: map[string]*renderBlock{}, thinking: map[string]string{}, status: "处理中", deliveryID: "preview:" + core.NewID(), started: time.Now().UnixMilli(), details: replyDetails{Model: g.config.Model.Model, ProjectPath: g.workspaceLabel(s.room, s.room.ProjectID, s.workspace.Work), ThinkingIconKey: g.thinkingIcon()}}
+	if usesTurnProtocol(s.session.Harness) {
+		r.details.Model = s.session.HarnessModel
+	} else if model, ok := g.adoptedTranscriptModel(s.room, s.session.ID, s.session.Profile); ok {
 		r.details.Model = model
 	} else if project, ok := g.config.Project(s.room.ProjectID); ok {
 		if selected, _, err := config.ResolveProjectModel(g.config, project, s.session.Profile); err == nil {
@@ -213,7 +216,7 @@ func (r *render) cardFitLocked(title, answer string, final, success bool) (core.
 	if cardTitle == "" {
 		cardTitle = r.g.cardTitle()
 	}
-	card, needsFile := boundedReplyCardTitle(cardTitle, title, answer, r.thinkingLocked(), r.thinkingCount, final, d, time.Duration(max(int64(0), time.Now().UnixMilli()-r.started))*time.Millisecond, success, r.g.quickTurnControls(r.room, r.session, r.turn, r.finalID, r.requester))
+	card, needsFile := boundedReplyCardTitle(cardTitle, title, answer, r.thinkingLocked(), r.thinkingCount, final, d, time.Duration(max(int64(0), time.Now().UnixMilli()-r.started))*time.Millisecond, success, r.g.quickTurnControls(r.room, r.session, r.turn, r.finalID, r.requester, r.harness))
 	if r.notice != "" {
 		card = fitCardBudget(appendReplyNotice(card, r.notice), core.CardPayloadLimit, "…")
 	}

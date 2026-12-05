@@ -10,13 +10,13 @@ _避免_: 用 bot、server 指代整个系统
 
 **原生运行时**
 
-Claude Code CLI 进程及其双向 `stream-json` 控制协议。模型、工具、子代理、compact 和后台工作由它执行。
+会话使用的本机 CLI 及其控制协议。后端标识（harness）为 `claude`、`codex` 或 `agy`；对应协议为 Claude stream-json、Codex app-server 或 Antigravity ACP。
 _英文_: native runtime
 _避免_: worker（旧 TypeScript 版本的每会话 Node worker）
 
 **会话**
 
-一个房间与一条原生 Claude session 的当前映射。默认（整群范围）群聊一群一条，线程只影响引用和回复位置，不拆分会话；话题范围的群每个话题一条；每个私聊独立。
+一个房间当前选择的一段会话，绑定后端和该后端的原生会话 ID。默认（整群范围）群聊一群一条，线程只影响引用和回复位置，不拆分会话；话题范围的群每个话题一条；每个私聊独立。
 _英文_: conversation
 _避免_: thread、进程（会话不是进程本身）
 

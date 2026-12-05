@@ -69,6 +69,8 @@ func TestParseHookAndNewFlags(t *testing.T) {
 		{[]string{"hook", "claude", "stop", "--config=c.json"}, "claude", "stop"},
 		{[]string{"hook", "agy", "pre-invocation"}, "agy", "pre-invocation"},
 		{[]string{"hook", "agy", "stop"}, "agy", "stop"},
+		{[]string{"hook", "codex", "stop"}, "codex", "stop"},
+		{[]string{"hook", "codex", "prompt"}, "codex", "prompt"},
 	} {
 		o, err := Parse(tc.args)
 		if err != nil || o.Command != "hook" || o.HookHarness != tc.harness || o.HookEvent != tc.event {
@@ -76,13 +78,13 @@ func TestParseHookAndNewFlags(t *testing.T) {
 		}
 	}
 	for _, bad := range [][]string{
-		{"hook", "codex", "stop"},
+		{"hook", "unknown", "stop"},
 		{"hook", "claude", "pre-invocation"},
 		{"hook", "agy", "prompt"},
 		{"notify", "--from-transcript", "--summary-file", "-"},
 		{"notify", "--arm-next-stop", "--from-transcript"},
 		{"notify", "--arm-next-stop", "--summary-file", "-"},
-		{"notify", "--harness", "codex"},
+		{"notify", "--harness", "unknown"},
 		{"attach", "--arm-next-stop"},
 		{"topic", "reply", "--from-transcript", "--text-file", "-"},
 		{"topic", "reply", "--harness", "invalid"},
@@ -753,4 +755,52 @@ func BenchmarkHookNoopStop(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestCodexHooksReturnOneAnswerForTheForwardedTurn(t *testing.T) {
+	cfg, data := writeHookTestConfig(t, t.TempDir())
+	unlock, err := workspace.Lock(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	original := spawnDetachedHook
+	t.Cleanup(func() { spawnDetachedHook = original })
+	var calls, answer string
+	spawnDetachedHook = func(args []string) error {
+		if calls != "" {
+			t.Fatal("duplicated Codex stop")
+		}
+		calls = strings.Join(args, " ")
+		for i, arg := range args {
+			if arg == "--text-file" {
+				b, e := os.ReadFile(args[i+1])
+				if e != nil {
+					t.Fatal(e)
+				}
+				answer = string(b)
+				_ = os.Remove(args[i+1])
+			}
+		}
+		return nil
+	}
+	run := func(event, name, turn, prompt, final string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{"hook_event_name": name, "session_id": "c1", "turn_id": turn, "last_assistant_message": final, "prompt": prompt})
+		var out bytes.Buffer
+		if err := runHook(context.Background(), Options{HookHarness: "codex", HookEvent: event, ConfigPath: cfg}, bytes.NewReader(payload), &out); err != nil || out.String() != "{}\n" {
+			t.Fatal(err, out.String())
+		}
+	}
+	run("prompt", "UserPromptSubmit", "t1", relayWrapperHeader+"\n消息ID: om_codex_hook\n内容:\nhello", "")
+	run("stop", "SubagentStop", "t1", "", "child result")
+	run("stop", "Stop", "t2", "", "different local turn")
+	if calls != "" {
+		t.Fatal("unrelated hook consumed relay")
+	}
+	run("stop", "Stop", "t1", "", "public final")
+	run("stop", "Stop", "t1", "", "repeat")
+	if !strings.Contains(calls, "--message-id om_codex_hook --native c1 --harness codex") || answer != "public final" {
+		t.Fatal(calls, answer)
+	}
 }

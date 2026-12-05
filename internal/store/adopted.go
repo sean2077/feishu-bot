@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"time"
 
 	"github.com/sean2077/feishu-bot/internal/core"
@@ -73,7 +74,8 @@ type AdoptedTopic struct {
 	ModelArg     string
 	// Harness identifies which local CLI owns this adopted session ("claude" or
 	// "agy"). Empty values on rows created before the column existed mean "claude".
-	Harness string
+	Harness         string
+	OfflineTakeover bool
 }
 
 // EffectiveHarness returns the normalized harness name for this adoption.
@@ -85,11 +87,11 @@ func (a AdoptedTopic) EffectiveHarness() string {
 	return a.Harness
 }
 
-const adoptedCols = "native,user,coalesce(room,''),coalesce(session,''),thread,coalesce(root,''),work,coalesce(session_name,''),coalesce(title,''),holder_pid,holder_started,state,created,updated,last_active,coalesce(settings_path,''),coalesce(effort,''),coalesce(model_arg,''),coalesce(harness,'')"
+const adoptedCols = "native,user,coalesce(room,''),coalesce(session,''),thread,coalesce(root,''),work,coalesce(session_name,''),coalesce(title,''),holder_pid,holder_started,state,created,updated,last_active,coalesce(settings_path,''),coalesce(effort,''),coalesce(model_arg,''),coalesce(harness,''),offline_takeover"
 
 func adoptedRow(r scanner) (AdoptedTopic, error) {
 	var a AdoptedTopic
-	err := r.Scan(&a.Native, &a.User, &a.Room, &a.Session, &a.Thread, &a.Root, &a.Work, &a.SessionName, &a.Title, &a.HolderPID, &a.HolderStarted, &a.State, &a.Created, &a.Updated, &a.LastActive, &a.SettingsPath, &a.Effort, &a.ModelArg, &a.Harness)
+	err := r.Scan(&a.Native, &a.User, &a.Room, &a.Session, &a.Thread, &a.Root, &a.Work, &a.SessionName, &a.Title, &a.HolderPID, &a.HolderStarted, &a.State, &a.Created, &a.Updated, &a.LastActive, &a.SettingsPath, &a.Effort, &a.ModelArg, &a.Harness, &a.OfflineTakeover)
 	return a, err
 }
 
@@ -310,10 +312,10 @@ func (s *Store) BindAdoptionRoot(native, room, root, session, configDir string, 
 		override = 1
 	}
 	return s.Transaction(context.Background(), func(tx *sql.Tx) error {
-		var work, state string
+		var work, state, harness string
 		var existingRoom, existingRoot sql.NullString
 		var existingSession sql.NullString
-		if err := tx.QueryRow("SELECT work,state,room,root,session FROM adopted_topics WHERE native=?", native).Scan(&work, &state, &existingRoom, &existingRoot, &existingSession); err != nil {
+		if err := tx.QueryRow("SELECT work,state,room,root,session,coalesce(nullif(harness,''),'claude') FROM adopted_topics WHERE native=?", native).Scan(&work, &state, &existingRoom, &existingRoot, &existingSession, &harness); err != nil {
 			return err
 		}
 		if state != AdoptedPending || existingSession.Valid {
@@ -332,7 +334,7 @@ func (s *Store) BindAdoptionRoot(native, room, root, session, configDir string, 
 		if claimed > 0 {
 			return ErrNativeClaimed
 		}
-		if _, err := tx.Exec("INSERT INTO sessions(id,room,cc,state,created) VALUES(?,?,?,'open',?)", session, room, native, created); err != nil {
+		if _, err := tx.Exec("INSERT INTO sessions(id,room,cc,state,created,harness) VALUES(?,?,?,'open',?,?)", session, room, native, created, harness); err != nil {
 			return err
 		}
 		if _, err := tx.Exec("INSERT INTO session_launch_identity(session,work,native_config,config_dir,config_override) VALUES(?,?,'inherit',?,?)", session, work, configDir, override); err != nil {
@@ -341,8 +343,8 @@ func (s *Store) BindAdoptionRoot(native, room, root, session, configDir string, 
 		if _, err := tx.Exec("INSERT INTO usage_coverage(session,room,started,prior_unknown) VALUES(?,?,?,1)", session, room, created); err != nil {
 			return err
 		}
-		result, err := tx.Exec("UPDATE adopted_topics SET room=?,root=?,session=?,last_active=?,updated=? WHERE native=? AND state=? AND session IS NULL AND (room IS NULL OR room=?) AND (root IS NULL OR root=?)",
-			room, root, session, time.Now().UnixMilli(), time.Now().UnixMilli(), native, AdoptedPending, room, root)
+		result, err := tx.Exec("UPDATE adopted_topics SET room=?,root=?,session=?,offline_takeover=CASE WHEN harness='agy' THEN ? ELSE offline_takeover END,last_active=?,updated=? WHERE native=? AND state=? AND session IS NULL AND (room IS NULL OR room=?) AND (root IS NULL OR root=?)",
+			room, root, session, filepath.IsAbs(configDir), time.Now().UnixMilli(), time.Now().UnixMilli(), native, AdoptedPending, room, root)
 		if err != nil {
 			return err
 		}
@@ -395,7 +397,7 @@ func (s *Store) ExpirePendingAdoptions(before int64, now int64) error {
 // UpdateAdoptionHolder records the local terminal process currently owning
 // the adopted native session.
 func (s *Store) UpdateAdoptionHolder(native string, pid int, started int64) error {
-	_, err := s.DB.Exec("UPDATE adopted_topics SET holder_pid=?,holder_started=?,last_active=?,updated=? WHERE native=? AND state IN (?,?)",
+	_, err := s.DB.Exec("UPDATE adopted_topics SET holder_pid=?,holder_started=?,offline_takeover=CASE WHEN harness='codex' THEN 0 ELSE offline_takeover END,last_active=?,updated=? WHERE native=? AND state IN (?,?)",
 		pid, started, time.Now().UnixMilli(), time.Now().UnixMilli(), native, AdoptedPending, AdoptedOpen)
 	return err
 }
@@ -468,4 +470,54 @@ func AuditDB(db *sql.DB, room, event string, detail core.Args) error {
 	}
 	_, err = db.Exec("INSERT INTO audit(at,room,event,detail) VALUES(?,?,?,?)", time.Now().UnixMilli(), room, event, string(j))
 	return err
+}
+
+// ConfirmAdoptedProfile permits a live agy owner to upgrade a pre-takeover
+// registration. It never rewrites an already bound provider profile or cwd.
+func (s *Store) ConfirmAdoptedProfile(record AdoptedTopic, dir string, override bool, legacyDir, unverified string) error {
+	return s.Transaction(context.Background(), func(tx *sql.Tx) error {
+		var saved, mode, work, harness, native string
+		var oldOverride bool
+		err := tx.QueryRow(`SELECT i.config_dir,i.native_config,i.work,i.config_override,s.harness,s.cc
+            FROM session_launch_identity i JOIN sessions s ON s.id=i.session
+            WHERE s.id=? AND s.room=? AND s.state='open'`, record.Session, record.Room).Scan(&saved, &mode, &work, &oldOverride, &harness, &native)
+		if err != nil {
+			return err
+		}
+		if mode != "inherit" || native != record.Native || harness != record.EffectiveHarness() || !core.SamePath(work, record.Work) {
+			return ErrLaunchIdentityChanged
+		}
+		if core.SamePath(saved, dir) && oldOverride == override {
+			if harness == "agy" {
+				_, err = tx.Exec("UPDATE adopted_topics SET offline_takeover=1 WHERE native=?", native)
+				return err
+			}
+			return nil
+		}
+		if harness != "agy" || record.OfflineTakeover || !(saved == unverified || core.SamePath(saved, legacyDir) || core.SamePath(saved, work)) {
+			return ErrLaunchIdentityChanged
+		}
+		_, err = tx.Exec("UPDATE session_launch_identity SET config_dir=?,config_override=? WHERE session=?", dir, override, record.Session)
+		if err == nil {
+			_, err = tx.Exec("UPDATE adopted_topics SET offline_takeover=1 WHERE native=?", native)
+		}
+		return err
+	})
+}
+
+// ReleaseCodexTerminal records the local owner's explicit confirmation that the
+// previous TUI and daemon turn have stopped. Rediscovery clears it atomically.
+func (s *Store) ReleaseCodexTerminal(native string) error {
+	res, err := s.DB.Exec("UPDATE adopted_topics SET offline_takeover=1 WHERE native=? AND harness='codex' AND holder_pid=0 AND state IN (?,?)", native, AdoptedPending, AdoptedOpen)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errors.New("Codex thread has not been released by its holder")
+	}
+	return nil
 }

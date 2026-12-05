@@ -17,6 +17,17 @@ var storeTemplate struct {
 }
 
 func TestMain(m *testing.M) {
+	// This test binary doubles as an installed Codex and an older agy without
+	// ACP. The gateway runs their real subcommand preflight on every platform.
+	if len(os.Args) == 3 && os.Args[2] == "--help" {
+		switch os.Args[1] {
+		case "app-server":
+			_, _ = os.Stdout.WriteString("Usage: codex app-server [OPTIONS]\n")
+			os.Exit(0)
+		case "acp":
+			os.Exit(2)
+		}
+	}
 	code := m.Run()
 	if storeTemplate.dir != "" {
 		_ = os.RemoveAll(storeTemplate.dir)

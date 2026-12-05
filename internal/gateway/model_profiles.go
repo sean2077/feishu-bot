@@ -65,6 +65,9 @@ func (g *Gateway) roomModelSelection(r core.Room, project core.Project, sessionI
 }
 
 func (g *Gateway) sessionProfile(s *core.Session) error {
+	if usesTurnProtocol(s.Harness) {
+		return nil
+	}
 	p, err := g.store.Preferences(s.RoomKey, s.ID)
 	if err != nil {
 		return err
@@ -88,10 +91,11 @@ func (g *Gateway) currentSession(r core.Room) (string, error) {
 // prepareProfile runs under the room dispatch lock. It stops only a confirmed
 // idle generation and never cancels queued inbox items or rotates the native ID.
 func (g *Gateway) prepareProfile(r core.Room) (bool, error) {
-	id, err := g.currentSession(r)
-	if err != nil || id == "" {
+	active, found, err := g.store.CurrentSession(r.Key)
+	if err != nil || !found || usesTurnProtocol(active.Harness) {
 		return true, err
 	}
+	id := active.ID
 	p, err := g.store.Preferences(r.Key, id)
 	if err != nil || p.RequestedProfile == nil {
 		return true, err
@@ -164,10 +168,11 @@ func (g *Gateway) profileInputs(r core.Room, inputs []core.Delivery) ([]core.Del
 	if len(inputs) == 0 {
 		return inputs, nil
 	}
-	id, err := g.currentSession(r)
-	if err != nil || id == "" {
+	active, found, err := g.store.CurrentSession(r.Key)
+	if err != nil || !found || usesTurnProtocol(active.Harness) {
 		return inputs, err
 	}
+	id := active.ID
 	p, err := g.store.Preferences(r.Key, id)
 	if err != nil || p.RequestedProfile == nil {
 		return inputs, err
@@ -206,6 +211,18 @@ func (g *Gateway) modelCommand(r core.Room, m core.Message, arg string) error {
 	project, ok := g.config.Project(r.ProjectID)
 	if !ok {
 		return errors.New("unknown conversation project")
+	}
+	h, err := g.roomHarness(r)
+	if err != nil {
+		return err
+	}
+	if usesTurnProtocol(h) {
+		text, err := g.nativeModelCommand(r, m.SenderID, h, arg)
+		if err != nil {
+			return err
+		}
+		g.notify(r, text, &m)
+		return nil
 	}
 	if arg == "" || arg == "--json" {
 		names := []string{"default"}
@@ -270,7 +287,7 @@ func (g *Gateway) modelCommand(r core.Room, m core.Message, arg string) error {
 		g.notify(r, "配置不存在；用 /model 查看可选配置。", &m)
 		return nil
 	}
-	s, err := g.store.Session(r.Key)
+	s, err := g.store.SessionForHarness(r.Key, g.defaultHarness(r))
 	if err != nil {
 		return err
 	}
@@ -298,6 +315,14 @@ func (g *Gateway) renameCommand(r core.Room, m core.Message, name string) error 
 	}
 	if err := g.store.RenameSession(r.Key, id, name); err != nil {
 		g.notify(r, err.Error(), &m)
+		return nil
+	}
+	h, err := g.roomHarness(r)
+	if err != nil {
+		return err
+	}
+	if usesTurnProtocol(h) {
+		g.notify(r, "已保存飞书会话名称。", &m)
 		return nil
 	}
 	g.notify(r, "会话名称变更已保存，原生标题待同步；未运行的会话将在下次启动时同步。用 /sessions 查看；/resume 支持本聊天的名称或唯一短 ID。", &m)

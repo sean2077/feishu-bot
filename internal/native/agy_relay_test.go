@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sean2077/feishu-bot/internal/core"
 )
 
 func fakeAgyRelay(args []string) int {
@@ -53,7 +55,7 @@ func TestSendAgyValidatesInputsAndRejectsScripts(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			outcome, err := SendAgy(ctx, tc.bin, tc.addr, tc.token, tc.conv, tc.text)
+			outcome, err := sendAgy(ctx, os.Environ(), tc.bin, tc.addr, tc.token, tc.conv, tc.text)
 			if outcome != InboxNotSent || err == nil {
 				t.Fatalf("got outcome=%v err=%v, want InboxNotSent + error", outcome, err)
 			}
@@ -73,7 +75,7 @@ func TestSendAgySuccessAndCleanEnv(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_TRAJECTORY_ID", "stale-traj")
 	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", "stale-meta")
 
-	outcome, err := SendAgy(context.Background(), os.Args[0], "127.0.0.1:45678", "secret-csrf", "conv-target-1", "hello from feishu")
+	outcome, err := sendAgy(context.Background(), os.Environ(), os.Args[0], "127.0.0.1:45678", "secret-csrf", "conv-target-1", "hello from feishu")
 	if outcome != InboxSubmitted || err != nil {
 		t.Fatalf("SendAgy = %v, %v", outcome, err)
 	}
@@ -104,7 +106,7 @@ func TestSendAgySuccessAndCleanEnv(t *testing.T) {
 
 func TestSendAgyPostLaunchFailureAndTimeoutAreUncertain(t *testing.T) {
 	t.Setenv("FEISHU_AGY_TEST_MODE", "fail")
-	outcome, err := SendAgy(context.Background(), os.Args[0], "127.0.0.1:45678", "secret-csrf-never-leak", "conv-1", "hi")
+	outcome, err := sendAgy(context.Background(), os.Environ(), os.Args[0], "127.0.0.1:45678", "secret-csrf-never-leak", "conv-1", "hi")
 	if outcome != InboxUncertain || err == nil {
 		t.Fatalf("non-zero exit = %v, %v; want InboxUncertain", outcome, err)
 	}
@@ -115,8 +117,24 @@ func TestSendAgyPostLaunchFailureAndTimeoutAreUncertain(t *testing.T) {
 	t.Setenv("FEISHU_AGY_TEST_MODE", "sleep")
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	outcome, err = SendAgy(ctx, os.Args[0], "127.0.0.1:45678", "secret-csrf-never-leak", "conv-1", "hi")
+	outcome, err = sendAgy(ctx, os.Environ(), os.Args[0], "127.0.0.1:45678", "secret-csrf-never-leak", "conv-1", "hi")
 	if outcome != InboxUncertain || err == nil {
 		t.Fatalf("timeout = %v, %v; want InboxUncertain", outcome, err)
+	}
+}
+
+func TestAgySenderDoesNotInheritServiceEnvironment(t *testing.T) {
+	// The fixture exits unsuccessfully and writes a dump only when these
+	// service credentials are present in its environment.
+	dump := filepath.Join(t.TempDir(), "leaked.json")
+	t.Setenv("FEISHU_AGY_TEST_MODE", "fail")
+	t.Setenv("FEISHU_AGY_TEST_DUMP", dump)
+	sender := NewAgySender(core.Config{AppSecretEnv: "FEISHU_AGY_TEST_MODE", Model: core.ModelConfig{TokenEnv: "FEISHU_AGY_TEST_DUMP"}})
+	outcome, err := sender(context.Background(), os.Args[0], "127.0.0.1:45678", "test-token", "conv-1", "hello")
+	if outcome != InboxSubmitted || err != nil {
+		t.Fatal(outcome, err)
+	}
+	if _, err := os.Stat(dump); !os.IsNotExist(err) {
+		t.Fatal("relay child received service credentials")
 	}
 }

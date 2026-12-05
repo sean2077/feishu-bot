@@ -19,6 +19,11 @@ import (
 // confirmed. It does not expose Feishu tools, an action relay or stdio RPC.
 // beforeStart runs only after every local launch check has passed.
 func Interactive(ctx context.Context, c core.Config, r core.Room, s core.Session, w core.Workspace, input *os.File, out, errOut io.Writer, beforeStart func() error) error {
+	if s.Harness == "codex" {
+		if err := CheckCodexRelease(ctx, w.ConfigDir, s.CCID); err != nil {
+			return err
+		}
+	}
 	cmd, cleanup, err := interactiveCommand(c, r, s, w)
 	if err != nil {
 		return err
@@ -35,6 +40,23 @@ func interactiveCommand(c core.Config, r core.Room, s core.Session, w core.Works
 	p, ok := c.Project(r.ProjectID)
 	if !ok {
 		return nil, nil, errors.New("unknown conversation project")
+	}
+	if s.Harness != "" && s.Harness != "claude" {
+		if !p.AllowsHarness(s.Harness) || !validSessionID(s.CCID) {
+			return nil, nil, errors.New("local handoff harness or native session ID is not authorized")
+		}
+		binary, err := HarnessExecutable(c, s.Harness)
+		if err != nil {
+			return nil, nil, err
+		}
+		args := []string{"--no-daemon", "--ask-for-approval", "on-request", "--sandbox", "workspace-write", "resume", s.CCID}
+		if s.Harness == "agy" {
+			args = []string{"--sandbox", "--conversation", s.CCID}
+		}
+		cmd := exec.Command(binary, args...)
+		cmd.Dir = w.Work
+		cmd.Env = HarnessEnvironment(c, w, p, s.Harness)
+		return cmd, func() {}, nil
 	}
 	c, _, err := config.ResolveProjectModel(c, p, s.Profile)
 	if err != nil {

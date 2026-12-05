@@ -2,7 +2,7 @@
 
 本页是模块边界、进程／会话模型和并发规则的当前契约。用户可见的授权、会话命令、补充、compact 和交付行为见[对话行为](conversation-contract.md)；配置项、默认值和运维步骤见[部署与配置](deployment.md)。
 
-Go 网关负责平台连接、授权、会话路由、持久交付和原生进程生命周期。Claude Code 负责模型循环、工具、子代理、上下文与后台工作。网关不增加第二个 planner、压缩器或业务调度器。
+Go 网关负责平台连接、授权、会话路由、持久交付和原生进程生命周期。各原生 CLI 负责自己的模型循环和工具执行。网关不增加第二个 planner、压缩器或业务调度器。
 
 ```mermaid
 flowchart TD
@@ -10,7 +10,7 @@ flowchart TD
     T --> G[授权、会话与交付]
     G <--> S[SQLite 状态]
     G <--> N[原生协议宿主]
-    N <--> C[Claude Code 原生进程]
+    N <--> C[会话绑定的原生 CLI]
     C --> M[模型、工具与后台工作]
     G --> T
 ```
@@ -21,7 +21,7 @@ flowchart TD
 |---|---|
 | `internal/core` | 可替换的 Transport、WorkerFactory、房间键和稳定的持久 JSON 类型 |
 | `internal/config` | 配置默认值、严格校验、模型头与凭据引用 |
-| `internal/store` | SQLite schema 5：收件／会话、原生身份未决、停止暂停、待补存用量、话题根消息交付、本地会话认领、恢复与保留策略 |
+| `internal/store` | SQLite schema 6：收件／会话、原生身份未决、停止暂停、待补存用量、话题根消息交付、本地会话认领、恢复与保留策略 |
 | `internal/workspace` | 稳定工作目录、原生配置身份、附件目录与迁移、安全文件快照与独占锁 |
 | `internal/feishu` | REST、长连接、原始内容解析、卡片回调截止、CardKit 和本应用表情 |
 | `internal/native` | 双向 stream-json、初始化、MCP、权限／hooks、会话显示名、输入归属和进程树 |
@@ -31,13 +31,15 @@ flowchart TD
 
 生产路径不加载 Node.js 或 TypeScript Agent SDK。Go 原生宿主直接实现 CLI 的双向控制协议；协议兼容性由固定 Claude 版本的真实进程回归验证（见[验证与验收](validation.md)），不能仅靠结构体编译成功来证明。飞书长连接使用官方 Go SDK 的公开 protobuf 帧定义，连接生命周期由可取消的 Go 适配层管理。同聊天消息进入稳定的有界队列，回调另有独立队列；队列及处理 context 属于整个服务生命周期，短暂重连不取消已接收的处理或丢弃队列，也不等待慢处理才建立新连接。ACK 始终属于接收该事件的旧 socket，晚到 ACK 失败不能关闭新连接；服务停止时统一取消处理并等待退出。
 
+网关使用同一套 Worker 生命周期和回复事件。`sessions.harness` 绑定每个会话的原生协议。Claude 使用双向 `stream-json`，Codex 使用 app-server 的 `thread/start|resume`、`turn/start` 与 turn/item 事件，agy 使用 ACP 的 session、prompt 与权限请求。两个新适配器按轮从 SQLite 接收输入，按原生会话和本轮输入关联输出。原生审批经网关绑定到已有飞书卡片；只回传本次决定。
+
 ## 房间、会话与输入
 
-[房间键](terminology.md)由 tenant、app、project、聊天类型、chat ID 和私聊用户 ID 组成，整群范围不包含线程；`sessionScope: "thread"` 的群在同样字段后追加话题根消息 ID，每个话题独立排队、执行和恢复，默认共用该群的工作目录。`threadWorkspaces` 只覆盖指定话题的原生 cwd，房间键、聊天级状态和原生 HOME 的布局不变，附件仍按话题分开；网关启动与本地终端交接均核对已有 `session_launch_identity`，不会把历史会话悄悄搬到新目录（见[话题会话](conversation-contract.md#话题会话)）。项目是资源／权限配置单元，不必是代码仓库。首次任务准备工作区并启动 Claude，热进程在后续消息中复用；没有每会话一个的 Node 宿主。
+[房间键](terminology.md)由 tenant、app、project、聊天类型、chat ID 和私聊用户 ID 组成，整群范围不包含线程；`sessionScope: "thread"` 的群在同样字段后追加话题根消息 ID，每个话题独立排队、执行和恢复，默认共用该群的工作目录。`threadWorkspaces` 只覆盖指定话题的原生 cwd，房间键、聊天级状态和原生 HOME 的布局不变，附件仍按话题分开；网关启动与本地终端交接均核对已有 `session_launch_identity`，不会把历史会话悄悄搬到新目录（见[话题会话](conversation-contract.md#话题会话)）。项目是资源／权限配置单元，不必是代码仓库。首次任务准备工作区并启动项目选择的原生 CLI，热进程在后续消息中复用；没有每会话一个的 Node 宿主。
 
-本地认领话题使用同样字段后追加根消息 ID 的七段**私聊**键。`adopted_topics` 保存 room、session、native ID、harness（`claude` 或 `agy`，旧记录空值视为 `claude`）、thread ID、根消息、登记 cwd、终端 holder、本地会话显示名、根卡片标题、最后活动时间和 `pending|open|uncertain|archived` 状态；房间的 `WorkspaceCWD` 只从该记录补全，并在每次解析时重新校验 adoptRoots。入站、恢复、outbox、卡片回调、历史读取和 `session run` 都经过同一个 adopted-aware 解析 helper；键形状合法但没有记录、记录不是 open 或工作目录失效时拒绝，不把七段键当作普通私聊。定期清理在 holder 不存活且超过 `adoptedArchiveMs` 无活动时归档记录并删除 endpoint 文件；owner 消息、`notify` 或 `attach` 会原地恢复为 open 后走原有续接路径。认领的本地控制通道沿用数据目录下的请求文件（临时文件 + rename），结果写回同一目录，不引入 socket 或命名管道；网关启动、本地终端交接和认领共用同一条原生会话身份与启动身份核对路径。
+本地认领话题使用同样字段后追加根消息 ID 的七段**私聊**键。`adopted_topics` 保存 room、session、native ID、harness（`claude`、`codex` 或 `agy`，旧记录空值视为 `claude`）、thread ID、根消息、登记 cwd、终端 holder、本地会话显示名、根卡片标题、最后活动时间和 `pending|open|uncertain|archived` 状态；房间的 `WorkspaceCWD` 只从该记录补全，并在每次解析时重新校验 adoptRoots。入站、恢复、outbox、卡片回调、历史读取和 `session run` 都经过同一个 adopted-aware 解析 helper；键形状合法但没有记录、记录不是 open 或工作目录失效时拒绝，不把七段键当作普通私聊。定期清理在 holder 不存活且超过 `adoptedArchiveMs` 无活动时归档记录并删除 endpoint 文件；owner 消息、`notify` 或 `attach` 会原地恢复为 open 后走原有续接路径。认领的本地控制通道沿用数据目录下的请求文件（临时文件 + rename），结果写回同一目录，不引入 socket 或命名管道；网关启动、本地终端交接和认领共用同一条原生会话身份与启动身份核对路径。
 
-任务通知复用 `adopted_topics` 和同一控制通道：`notify` 首次创建话题、之后追加回复；`topic reply` 把本地会话的答案写回话题。根卡片、`/status` 和回复页脚使用登记的本地会话显示名与 native ID 标识绑定关系；`feishu-bot topics` 以只读连接反查。超过文本上限的 `notify` 或 `topic reply` 在发送截断预览的同时，通过临时私有 `.md` 文件调用传输层附件接口上传完整正文并在上传后清理。终端仍存活时，网关按记录的 harness 将 owner 的普通话题消息提交给本地会话：Claude Code 走原生跨会话收件箱，Antigravity (`agy`) 通过 `agy agentapi send-message`（带隔离环境、10 秒超时与 Windows 无窗口）中继；两者均使用独立的 `forwarded` 收件状态，不进入网关的原生输入队列，也不启动第二个进程。`agy` 话题不支持终端退出后的网关续跑：`adoptionHold` 与入站守卫在本地终端离线时一律拒绝启动 Claude worker 并返回一次离线说明。中继 endpoint（socket/token 或 `agy` LS 地址/CSRF token）在内存中使用，并以每个 native 一个 0600 文件暂存在 `dataDir/endpoints`（原子写入）；重启只在 holder PID、启动时间与 harness 仍匹配且会话未切换时恢复，holder 释放、重新认领未携带新 endpoint、`/new` 或恢复后确定失败时删除文件。凭据不写 SQLite、日志或审计。未回复的转递消息标 uncertain、不重放。跨平台 holder 凭据恢复在 `/proc` 不可用时（Windows／macOS）回退读取本地 Pane Registry v1（`agent-panes`），验证存活 PID 与启动时间。本地 `feishu-bot hook` 子命令通过 `<dataDir>/relay-pending/` 的 0600 原子待发状态与平台脱离进程（Unix `Setsid`、Windows `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS`）实现 Stop hook 自动回传与 `--arm-next-stop` 单次通知，避免模型二次生成。
+任务通知复用 `adopted_topics` 和同一控制通道：`notify` 首次创建话题、之后追加回复；`topic reply` 把本地会话的答案写回话题。根卡片、`/status` 和回复页脚使用登记的本地会话显示名与 native ID 标识绑定关系；`feishu-bot topics` 以只读连接反查。超过文本上限的 `notify` 或 `topic reply` 在发送截断预览的同时，通过临时私有 `.md` 文件调用传输层附件接口上传完整正文并在上传后清理。终端仍存活时，网关按记录的 harness 将 owner 的普通话题消息提交给本地会话：Claude Code 走原生跨会话收件箱，Antigravity (`agy`) 通过 `agy agentapi send-message`（带隔离环境、10 秒超时与 Windows 无窗口）中继；Codex 通过明确的 thread ID 执行 `codex queue`。三种后端均使用独立的 `forwarded` 收件状态，不进入网关的原生输入队列，也不启动第二个进程。终端交接需匹配登记的后端、原生 ID、cwd 与原生配置目录。旧 agy 认领若尚未核对配置身份，保持在线中继；本机重新登记后才能交接。中继 endpoint（socket/token 或 `agy` LS 地址/CSRF token）在内存中使用，并以每个 native 一个 0600 文件暂存在 `dataDir/endpoints`（原子写入）；重启只在 holder PID、启动时间与 harness 仍匹配且会话未切换时恢复，holder 释放、重新认领未携带新 endpoint、`/new` 或恢复后确定失败时删除文件。凭据不写 SQLite、日志或审计。未回复的转递消息标 uncertain、不重放。跨平台 holder 凭据恢复在 `/proc` 不可用时（Windows／macOS）回退读取本地 Pane Registry v1（`agent-panes`），验证存活 PID 与启动时间。本地 `feishu-bot hook` 子命令通过 `<dataDir>/relay-pending/` 的 0600 原子待发状态与平台脱离进程（Unix `Setsid`、Windows `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS`）实现 Stop hook 自动回传与 `--arm-next-stop` 单次通知，避免模型二次生成。
 
 授权在保存正文、下载、回执和模型调用之前完成，规则见[授权与触发](conversation-contract.md#授权与触发)。同一授权检查复用于恢复、历史、引用、附件、审批和输出重试。其他机器人的入站只由显式群 `allowOtherBots` 开启，仍要求明确 @，并受同一话题连续轮数限制；它们的内容是不可信输入，不能借 `mention_bot` 获得 action、审批或维护者身份。
 

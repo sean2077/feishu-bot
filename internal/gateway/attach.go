@@ -22,14 +22,17 @@ func validRequestHarness(harness string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(harness)) {
 	case "", "claude":
 		return "claude", true
-	case "agy":
-		return "agy", true
+	case "agy", "codex":
+		return strings.ToLower(strings.TrimSpace(harness)), true
 	default:
 		return "", false
 	}
 }
 
 func endpointFromAttach(harness string, req core.AttachRequest) adoptEndpoint {
+	if harness == "codex" {
+		return adoptEndpoint{Harness: harness, Native: req.Native, ConfigPath: req.ConfigPath}
+	}
 	if harness == "agy" {
 		return adoptEndpoint{
 			Harness:      "agy",
@@ -50,6 +53,9 @@ func endpointFromAttach(harness string, req core.AttachRequest) adoptEndpoint {
 }
 
 func endpointFromNotify(harness string, req core.NotifyRequest) adoptEndpoint {
+	if harness == "codex" {
+		return adoptEndpoint{Harness: harness, Native: req.Native, ConfigPath: req.ConfigPath}
+	}
 	if harness == "agy" {
 		return adoptEndpoint{
 			Harness:      "agy",
@@ -160,7 +166,9 @@ func (g *Gateway) syncAdoptionName(ctx context.Context, record *store.AdoptedTop
 	}
 	warnings := []string{}
 	if record.Root != "" {
-		if err := g.transport.Update(ctx, record.Root, attachCardForHarness(record.EffectiveHarness(), name, record.Title, record.Work, record.Native)); err != nil {
+		room, _ := g.roomFromKey(record.Room)
+		current, _, _ := g.store.CurrentSession(record.Room)
+		if err := g.transport.Update(ctx, record.Root, attachCardForHarness(record.EffectiveHarness(), name, record.Title, record.Work, record.Native, g.allowsTerminalTakeover(room, current, *record))); err != nil {
 			g.audit(record.Room, "adopt_card_update_failed", core.Args{"native": record.Native, "error": core.Redact(err.Error(), g.secrets)})
 			warnings = append(warnings, "根卡片标题更新失败；会话名已记录")
 		} else {
@@ -176,13 +184,19 @@ func (g *Gateway) syncAdoptionName(ctx context.Context, record *store.AdoptedTop
 }
 
 func attachCard(name, title, work, nativeID string) core.Args {
-	return attachCardForHarness("claude", name, title, work, nativeID)
+	return attachCardForHarness("claude", name, title, work, nativeID, true)
 }
 
-func attachCardForHarness(harness, name, title, work, nativeID string) core.Args {
+func attachCardForHarness(harness, name, title, work, nativeID string, takeover bool) core.Args {
 	body := "工作目录：" + work + "\n会话 ID：`" + nativeID + "`\n恢复终端：`claude --resume " + nativeID + "`"
 	if harness == "agy" {
 		body = "类型：Antigravity (agy) · 仅在线终端中继（终端退出后不支持网关续跑）\n工作目录：" + work + "\n会话 ID：`" + nativeID + "`"
+	}
+	if harness == "codex" {
+		body = "类型：Codex · 在线排队。终端与 daemon 停止后请在本机显式交接。\n工作目录：" + work + "\n会话 ID：`" + nativeID + "`"
+	}
+	if harness == "agy" && takeover {
+		body = "类型：" + harness + " · 本机终端退出后可继续原会话\n工作目录：" + work + "\n会话 ID：`" + nativeID + "`"
 	}
 	return core.Args{
 		"config": core.Args{"wide_screen_mode": true},
@@ -194,13 +208,19 @@ func attachCardForHarness(harness, name, title, work, nativeID string) core.Args
 }
 
 func attachSummary(summary string) string {
-	return attachSummaryForHarness("claude", summary)
+	return attachSummaryForHarness("claude", summary, true)
 }
 
-func attachSummaryForHarness(harness, summary string) string {
+func attachSummaryForHarness(harness, summary string, takeover bool) string {
 	intro := "已接管本地 Claude Code 会话。终端退出后，直接在话题内发消息即可继续。"
 	if harness == "agy" {
 		intro = "已连接本地 Antigravity (agy) 会话（仅在线终端中继，终端退出后不支持网关续跑）。"
+	}
+	if harness == "codex" {
+		intro = "已关联本机 Codex 会话。在线时消息排入本机线程；退出后请在本机用 attach --holder-pid 0 交接。"
+	}
+	if harness == "agy" && takeover {
+		intro = "已关联本机 " + harness + " 会话。终端退出后，可在本话题继续原会话。"
 	}
 	if strings.TrimSpace(summary) == "" {
 		return intro
@@ -341,12 +361,32 @@ func (g *Gateway) existingAdoption(ctx context.Context, req core.AttachRequest, 
 			g.audit(record.Room, "adopt_reattach_rejected", core.Args{"native": record.Native, "user": req.User, "reason": reason})
 			return core.AttachResult{}, errors.New("该话题仍有运行中的任务、待处理输入、未完成输出或审批。请先在话题里 /stop，等运行结束后再认领")
 		}
+		if req.ReleaseTerminal {
+			pending, err := g.store.UnansweredForwarded(record.Room)
+			if err != nil {
+				return core.AttachResult{}, err
+			}
+			if len(pending) > 0 {
+				return core.AttachResult{}, errors.New("已有转递仍待回执，请先确认本机队列及未回复消息")
+			}
+		}
+		if err = g.upgradeTerminalRegistration(record, req.NativeProfile); err != nil {
+			return core.AttachResult{}, err
+		}
 		if err = g.store.UpdateAdoptionHolder(record.Native, req.HolderPID, req.HolderStarted); err != nil {
 			return core.AttachResult{}, err
 		}
+		if req.ReleaseTerminal {
+			if err = g.store.ReleaseCodexTerminal(req.Native); err != nil {
+				return core.AttachResult{}, err
+			}
+			g.removeAdoptEndpoint(record.Room)
+		}
 		record.HolderPID, record.HolderStarted = req.HolderPID, req.HolderStarted
 		g.clearAdoptNotice(record.Room)
-		g.setAdoptEndpoint(record.Room, endpointFromAttach(harness, req))
+		if !req.ReleaseTerminal {
+			g.setAdoptEndpoint(record.Room, endpointFromAttach(harness, req))
+		}
 		result, err := existingAdoptionResult(record, req.HolderPID, req.HolderStarted)
 		if err == nil {
 			result.Warnings = append(result.Warnings, g.syncAdoptionName(ctx, &record, req.SessionName)...)
@@ -385,8 +425,23 @@ func (g *Gateway) attach(ctx context.Context, req core.AttachRequest) (core.Atta
 		return core.AttachResult{}, errors.New("本地会话 ID 无效")
 	}
 	harness, validHarness := validRequestHarness(req.Harness)
-	if !validHarness {
+	if !validHarness || (harness == "codex" && !core.ValidCodexThreadID(req.Native)) {
 		return core.AttachResult{}, errors.New("不支持的本地客户端类型")
+	}
+	if req.ReleaseTerminal && (harness != "codex" || req.HolderPID != 0 || req.NativeProfile == "") {
+		return core.AttachResult{}, errors.New("离线交接需要 Codex 配置身份并确认本地会话已停止")
+	}
+	if req.ReleaseTerminal {
+		dir, _, profileErr := terminalLaunchProfile(harness, req.NativeProfile)
+		if profileErr != nil {
+			return core.AttachResult{}, profileErr
+		}
+		if err := native.CheckCodexRelease(ctx, dir, req.Native); err != nil {
+			return core.AttachResult{}, err
+		}
+		if _, _, live := native.FindLivePaneEntry("", "codex", req.Native, 0, 0); live {
+			return core.AttachResult{}, errors.New("本机终端仍持有此 Codex 会话，请先结束该终端")
+		}
 	}
 	if req.HolderPID < 0 || req.HolderStarted < 0 {
 		return core.AttachResult{}, errors.New("本地终端进程信息无效")
@@ -398,6 +453,9 @@ func (g *Gateway) attach(ctx context.Context, req core.AttachRequest) (core.Atta
 	project, ok := g.config.Project(dm.ProjectID)
 	if !ok || project.NativeConfig != "inherit" {
 		return core.AttachResult{}, errors.New("认领要求项目的 nativeConfig 为 inherit")
+	}
+	if harness == "codex" && !project.AllowsHarness(harness) {
+		return core.AttachResult{}, errors.New("此项目未启用 Codex")
 	}
 	title := strings.Join(strings.Fields(cleanAttachText(req.Title, core.AdoptTitleRunes)), " ")
 	if title == "" {
@@ -423,7 +481,7 @@ func (g *Gateway) attach(ctx context.Context, req core.AttachRequest) (core.Atta
 	}
 	var work, configDir string
 	var override bool
-	if harness == "agy" {
+	if harness != "claude" {
 		if strings.TrimSpace(req.CWD) == "" {
 			return core.AttachResult{}, errors.New("agy 会话认领需要有效的工作目录")
 		}
@@ -434,10 +492,9 @@ func (g *Gateway) attach(ctx context.Context, req core.AttachRequest) (core.Atta
 		if !g.config.AdoptWorkAllowed(req.User, work) {
 			return core.AttachResult{}, errors.New("本地会话工作目录不在 adoptRoots 内")
 		}
-		if _, dir, ov, cfgErr := workspace.InheritedConfig(); cfgErr == nil {
-			configDir, override = dir, ov
-		} else {
-			configDir, override = work, false
+		configDir, override, err = terminalLaunchProfile(harness, req.NativeProfile)
+		if err != nil {
+			return core.AttachResult{}, err
 		}
 	} else {
 		_, configDir, override, err = workspace.InheritedConfig()
@@ -471,7 +528,7 @@ func (g *Gateway) attach(ctx context.Context, req core.AttachRequest) (core.Atta
 	if err != nil {
 		return core.AttachResult{}, err
 	}
-	if harness != "agy" {
+	if harness == "claude" {
 		g.recordAdoptLaunch(req.Native)
 	}
 	if !created {
@@ -479,6 +536,12 @@ func (g *Gateway) attach(ctx context.Context, req core.AttachRequest) (core.Atta
 	}
 	if harness != "claude" {
 		if err = g.store.SetAdoptionHarness(req.Native, harness); err != nil {
+			_ = g.store.DeleteUnsentAdoption(req.Native)
+			return core.AttachResult{}, err
+		}
+	}
+	if req.ReleaseTerminal {
+		if err = g.store.ReleaseCodexTerminal(req.Native); err != nil {
 			_ = g.store.DeleteUnsentAdoption(req.Native)
 			return core.AttachResult{}, err
 		}
@@ -492,7 +555,7 @@ func (g *Gateway) attach(ctx context.Context, req core.AttachRequest) (core.Atta
 		_ = g.store.DeleteUnsentAdoption(req.Native)
 		return core.AttachResult{}, errors.New("当前传输不支持认领卡片")
 	}
-	rootID, chatID, err := sender.SendUserCard(core.WithDeliveryID(ctx, "attach:"+req.ID+":root"), req.User, attachCardForHarness(harness, name, title, work, req.Native))
+	rootID, chatID, err := sender.SendUserCard(core.WithDeliveryID(ctx, "attach:"+req.ID+":root"), req.User, attachCardForHarness(harness, name, title, work, req.Native, project.AllowsHarness(harness) && req.NativeProfile != ""))
 	recordEvidence := func() {
 		if rootID == "" || chatID == "" {
 			return
@@ -525,7 +588,7 @@ func (g *Gateway) attach(ctx context.Context, req core.AttachRequest) (core.Atta
 		_ = g.store.MarkAdoptionUncertain(req.Native)
 		return core.AttachResult{State: store.AdoptedUncertain, ChatID: chatID, RootMessageID: rootID, SessionName: name, Error: "根卡片已发送，但会话记录写入失败；请核查根消息 " + rootID + "。"}, nil
 	}
-	replyID, err := g.transport.Send(core.WithDeliveryID(ctx, "attach:"+req.ID+":thread"), room, attachSummaryForHarness(harness, summary), rootID, "")
+	replyID, err := g.transport.Send(core.WithDeliveryID(ctx, "attach:"+req.ID+":thread"), room, attachSummaryForHarness(harness, summary, project.AllowsHarness(harness) && req.NativeProfile != ""), rootID, "")
 	if err != nil {
 		_ = g.store.MarkAdoptionUncertain(req.Native)
 		return core.AttachResult{State: store.AdoptedUncertain, ChatID: chatID, RootMessageID: rootID, SessionName: name, Error: "根卡片已发送，但话题回复失败；请核查根消息 " + rootID + "。"}, nil
@@ -543,7 +606,9 @@ func (g *Gateway) attach(ctx context.Context, req core.AttachRequest) (core.Atta
 		"native": req.Native, "user": req.User, "work": work, "harness": harness,
 		"root": rootID, "thread": message.ThreadID, "holderPid": req.HolderPID,
 	})
-	g.setAdoptEndpoint(room.Key, endpointFromAttach(harness, req))
+	if !req.ReleaseTerminal {
+		g.setAdoptEndpoint(room.Key, endpointFromAttach(harness, req))
+	}
 	return core.AttachResult{
 		OK:            true,
 		State:         store.AdoptedOpen,

@@ -103,6 +103,18 @@ func validateProjectEnvironment(p *core.Project, derived map[string]string) erro
 	fail := func(name, reason string) error {
 		return &ProjectEnvError{Project: p.ID, Variable: name, Reason: reason}
 	}
+	validateName := func(name string) error {
+		if !envNamePattern.MatchString(name) {
+			return fail(name, "name must match ^[A-Za-z_][A-Za-z0-9_]*$")
+		}
+		if (p.AllowsHarness("codex") || p.AllowsHarness("agy")) && strings.EqualFold(name, "CODEX_HOME") {
+			return fail(name, "native profile location is controlled by nativeConfig")
+		}
+		if reason, ok := reservedProjectEnv(name, derived); ok {
+			return fail(name, reason)
+		}
+		return nil
+	}
 	envNames := make([]string, 0, len(p.Env))
 	for name := range p.Env {
 		envNames = append(envNames, name)
@@ -110,11 +122,8 @@ func validateProjectEnvironment(p *core.Project, derived map[string]string) erro
 	sort.Strings(envNames)
 	seenEnv := map[string]string{}
 	for _, name := range envNames {
-		if !envNamePattern.MatchString(name) {
-			return fail(name, "name must match ^[A-Za-z_][A-Za-z0-9_]*$")
-		}
-		if reason, ok := reservedProjectEnv(name, derived); ok {
-			return fail(name, reason)
+		if err := validateName(name); err != nil {
+			return err
 		}
 		if !nonempty(p.Env[name]) {
 			return fail(name, "value must be nonempty and must not contain NUL")
@@ -127,11 +136,8 @@ func validateProjectEnvironment(p *core.Project, derived map[string]string) erro
 	}
 	seenPassthrough := map[string]string{}
 	for _, name := range p.EnvPassthrough {
-		if !envNamePattern.MatchString(name) {
-			return fail(name, "name must match ^[A-Za-z_][A-Za-z0-9_]*$")
-		}
-		if reason, ok := reservedProjectEnv(name, derived); ok {
-			return fail(name, reason)
+		if err := validateName(name); err != nil {
+			return err
 		}
 		lower := strings.ToLower(name)
 		if previous, ok := seenPassthrough[lower]; ok {
@@ -203,14 +209,14 @@ func Parse(data []byte, baseDir string) (core.Config, error) {
 		delete(runtimeMap, "mode")
 		raw["runtime"], _ = json.Marshal(runtimeMap)
 	}
-	if err := nonemptyFields(runtimeMap, "claudeExecutable"); err != nil {
+	if err := nonemptyFields(runtimeMap, "claudeExecutable", "codexExecutable", "agyExecutable"); err != nil {
 		return core.Config{}, err
 	}
 	if err := nonemptyFields(raw, "dataDir"); err != nil {
 		return core.Config{}, err
 	}
 	var modelMap map[string]json.RawMessage
-	if err := json.Unmarshal(raw["model"], &modelMap); err != nil || modelMap == nil {
+	if v, ok := raw["model"]; ok && (json.Unmarshal(v, &modelMap) != nil || modelMap == nil) {
 		return core.Config{}, errors.New("model must be an object")
 	}
 	if err := nonemptyFields(modelMap, "smallModel"); err != nil {
@@ -224,10 +230,24 @@ func Parse(data []byte, baseDir string) (core.Config, error) {
 		if p == nil {
 			return core.Config{}, errors.New("project must be an object")
 		}
-		if err := nonemptyFields(p, "cwd", "seedDir", "trustedConfigDir", "settingsFile", "appendSystemPromptFile"); err != nil {
+		if err := nonemptyFields(p, "cwd", "seedDir", "trustedConfigDir", "settingsFile", "appendSystemPromptFile", "defaultHarness"); err != nil {
 			return core.Config{}, err
 		}
+		var selection core.Project
+		if v := p["allowedHarnesses"]; v != nil {
+			if err := json.Unmarshal(v, &selection.AllowedHarnesses); err != nil || len(selection.AllowedHarnesses) == 0 {
+				return core.Config{}, errors.New("allowedHarnesses must be a nonempty list")
+			}
+		}
+		if v := p["defaultHarness"]; v != nil {
+			if err := json.Unmarshal(v, &selection.DefaultHarness); err != nil {
+				return core.Config{}, errors.New("invalid defaultHarness")
+			}
+		}
 		mode := "acceptEdits"
+		if selection.AllowsHarness("codex") || selection.AllowsHarness("agy") {
+			mode = "default"
+		}
 		if v, ok := p["autoApproveWorkspace"]; ok {
 			if string(v) != "false" {
 				return core.Config{}, errors.New("autoApproveWorkspace is unsupported; use permissionMode and allowedTools")
@@ -486,8 +506,8 @@ func validate(c *core.Config, base string) error {
 			return fmt.Errorf("%s: invalid id", k)
 		}
 	}
-	if !nonempty(c.DataDir) || !nonempty(c.Model.Model) {
-		return errors.New("dataDir and model.model must be nonempty")
+	if !nonempty(c.DataDir) {
+		return errors.New("dataDir must be nonempty")
 	}
 	c.DataDir = absolute(base, c.DataDir)
 	if c.Feedback.Export.Enabled && !nonempty(c.Feedback.Export.Dir) {
@@ -499,31 +519,14 @@ func validate(c *core.Config, base string) error {
 		}
 		c.Feedback.Export.Dir = absolute(base, c.Feedback.Export.Dir)
 	}
-	if c.Runtime.ClaudeExecutable != "" {
-		c.Runtime.ClaudeExecutable = absolute(base, c.Runtime.ClaudeExecutable)
-	}
-	u, err := url.Parse(c.Model.BaseURL)
-	if err != nil || u.Host == "" || u.Hostname() == "" {
-		return errors.New("invalid model.baseUrl")
-	}
-	if u.Scheme != "https" && !(u.Scheme == "http" && c.Model.AllowHTTP) {
-		return errors.New("model gateway must use HTTPS")
-	}
-	if port := u.Port(); port != "" {
-		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-			return errors.New("invalid model.baseUrl port")
+	for _, path := range []*string{&c.Runtime.ClaudeExecutable, &c.Runtime.CodexExecutable, &c.Runtime.AgyExecutable} {
+		if *path != "" {
+			*path = absolute(base, *path)
 		}
 	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("model.baseUrl must not contain credentials, query or fragment")
-	}
-	c.Model.BaseURL = strings.TrimSuffix(strings.TrimSuffix(u.String(), "/"), "/v1")
-	if c.Model.SmallModel == "" {
-		c.Model.SmallModel = c.Model.Model
-	}
-	for key, v := range c.Model.ExtraHeaders {
-		if !headerPattern.MatchString(key) || !nonempty(v) || strings.ContainsAny(v, "\r\n") {
-			return errors.New("invalid model header")
+	if c.UsesHarness("claude") || c.Model.BaseURL != "" || c.Model.Model != "" || len(c.Model.ExtraHeaders) > 0 {
+		if err := validateClaudeModel(c); err != nil {
+			return err
 		}
 	}
 	projects := map[string]bool{}
@@ -553,6 +556,9 @@ func validate(c *core.Config, base string) error {
 				return errors.New("project owners must be maintainers")
 			}
 			owners[owner] = true
+		}
+		if err := validateHarnesses(*p); err != nil {
+			return fmt.Errorf("project %s: %w", p.ID, err)
 		}
 		if p.NativeConfig != "isolated" && p.NativeConfig != "inherit" {
 			return errors.New("nativeConfig must be isolated or inherit")
@@ -748,6 +754,16 @@ func validate(c *core.Config, base string) error {
 			return errors.New("invalid group binding")
 		}
 		seen[g.ChatID] = true
+		project, _ := c.Project(g.ProjectID)
+		if g.AllowAllMembers && (project.AllowsHarness("codex") || project.AllowsHarness("agy")) {
+			return errors.New("allowAllMembers is incompatible with Codex/agy; list trusted members or use a Claude-only project")
+		}
+		if !project.AllowsHarness("claude") && g.AllowOtherBots {
+			return errors.New("allowOtherBots requires a Claude-enabled project")
+		}
+		if (project.AllowsHarness("codex") || project.AllowsHarness("agy")) && g.TopicHistory == "chat" {
+			return errors.New("topicHistory chat requires a Claude-only project")
+		}
 		if g.AllowOtherBots && g.ChatID == core.AnyGroupChatID {
 			return errors.New("allowOtherBots requires an explicit group")
 		}
@@ -812,6 +828,9 @@ func validate(c *core.Config, base string) error {
 		if dm.IdleNewSessionMS < 0 || dm.IdleNewSessionMS > 30*86400000 {
 			return fmt.Errorf("dms[%d].idleNewSessionMs: invalid integer", i)
 		}
+		if p, _ := c.Project(dm.ProjectID); len(dm.HistoryChats) > 0 && (p.AllowsHarness("codex") || p.AllowsHarness("agy")) {
+			return errors.New("dms[].historyChats requires a Claude-only project")
+		}
 		if len(dm.HistoryChats) > 32 {
 			return errors.New("too many DM historyChats entries")
 		}
@@ -850,7 +869,7 @@ func validate(c *core.Config, base string) error {
 					return fmt.Errorf("dms[%d].adoptRoots[%d] must be a nonempty directory", i, j)
 				}
 				root = absolute(base, root)
-				root, err = filepath.EvalSymlinks(root)
+				root, err := filepath.EvalSymlinks(root)
 				if err != nil {
 					return fmt.Errorf("dms[%d].adoptRoots[%d] must be an existing directory", i, j)
 				}
@@ -932,4 +951,35 @@ func Secrets(c core.Config) []string {
 		result = append(result, v)
 	}
 	return result
+}
+
+func validateClaudeModel(c *core.Config) error {
+	if !nonempty(c.Model.Model) {
+		return errors.New("model.model is required when Claude is configured")
+	}
+	u, err := url.Parse(c.Model.BaseURL)
+	if err != nil || u.Host == "" || u.Hostname() == "" {
+		return errors.New("invalid model.baseUrl")
+	}
+	if u.Scheme != "https" && !(u.Scheme == "http" && c.Model.AllowHTTP) {
+		return errors.New("model gateway must use HTTPS")
+	}
+	if port := u.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return errors.New("invalid model.baseUrl port")
+		}
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("model.baseUrl must not contain credentials, query or fragment")
+	}
+	c.Model.BaseURL = strings.TrimSuffix(strings.TrimSuffix(u.String(), "/"), "/v1")
+	if c.Model.SmallModel == "" {
+		c.Model.SmallModel = c.Model.Model
+	}
+	for key, v := range c.Model.ExtraHeaders {
+		if !headerPattern.MatchString(key) || !nonempty(v) || strings.ContainsAny(v, "\r\n") {
+			return errors.New("invalid model header")
+		}
+	}
+	return nil
 }

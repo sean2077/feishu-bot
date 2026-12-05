@@ -369,3 +369,185 @@ func TestAgyOfflineNeverLaunchesClaudeWorkerAndNotifiesOnce(t *testing.T) {
 		t.Fatal("/new did not release agy adoption hold")
 	}
 }
+
+func TestAdoptedCodexRequiresExplicitReleaseAndMatchingProfile(t *testing.T) {
+	f, work, _ := agyFixture(t)
+	const id = "00000000-0000-4000-8000-000000000001"
+	profile, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", profile)
+	f.g.config.Projects[0].AllowedHarnesses = []string{"claude", "codex"}
+	req := core.AttachRequest{ID: core.NewID(), User: "member", Native: id, Harness: "codex", NativeProfile: profile, CWD: work, HolderPID: 1 << 30}
+	result := f.g.Attach(context.Background(), req)
+	if !result.OK {
+		t.Fatal(result.Error)
+	}
+	room, ok := f.g.roomFromKey(result.Room)
+	if !ok {
+		t.Fatal("no room")
+	}
+	current, found, err := f.s.CurrentSession(room.Key)
+	if !found || err != nil || current.CCID != id || current.Harness != "codex" || !f.g.adoptionHold(room) {
+		t.Fatal(current, err, "implicit takeover after TUI exit")
+	}
+	req.ID = core.NewID()
+	req.HolderPID = 0
+	req.ReleaseTerminal = true
+	req.NativeProfile = t.TempDir()
+	if invalid := f.g.Attach(context.Background(), req); invalid.OK {
+		t.Fatal("different profile allowed takeover")
+	}
+	req.ID = core.NewID()
+	req.NativeProfile = profile
+	result = f.g.Attach(context.Background(), req)
+	if !result.OK || f.g.adoptionHold(room) {
+		t.Fatal("explicit release failed", result)
+	}
+	req.ReleaseTerminal = false
+	req.HolderPID = os.Getpid()
+	req.HolderStarted, _ = process.StartTime(req.HolderPID)
+	req.ID = core.NewID()
+	if result = f.g.Attach(context.Background(), req); !result.OK || !f.g.adoptionHold(room) {
+		t.Fatal("live TUI failed to reacquire", result)
+	}
+	rec, _, _ := f.s.AdoptedTopicByRoom(room.Key)
+	if rec.OfflineTakeover {
+		t.Fatal("live holder kept stale release permission")
+	}
+}
+
+func TestLegacyAgyRegistrationRequiresFreshProfileToTakeOver(t *testing.T) {
+	f, work, id := agyFixture(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	dir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.g.config.Projects[0].AllowedHarnesses = []string{"claude", "agy"}
+	req := core.AttachRequest{ID: core.NewID(), User: "member", Native: id, Harness: "agy", CWD: work, HolderPID: 1 << 30}
+	result := f.g.Attach(context.Background(), req)
+	if !result.OK {
+		t.Fatal(result.Error)
+	}
+	room, ok := f.g.roomFromKey(result.Room)
+	if !ok || !f.g.adoptionHold(room) {
+		t.Fatal("unattested profile took over")
+	}
+	req.ID = core.NewID()
+	req.NativeProfile = dir
+	result = f.g.Attach(context.Background(), req)
+	if !result.OK || f.g.adoptionHold(room) {
+		t.Fatal("revalidated agy identity held", result)
+	}
+	current, _, _ := f.s.CurrentSession(room.Key)
+	if current.Harness != "agy" || current.CCID != id {
+		t.Fatal("crossed native identity", current)
+	}
+}
+
+// Integration with the real isolated queue command and the existing fake
+// Feishu transport. The synthetic thread has no credentials or model.
+func TestRealCodexTopicRoutesOnlyItsOwnersMessage(t *testing.T) {
+	binary := os.Getenv("CODEX_NATIVE_PATH")
+	if binary == "" {
+		t.Skip("set CODEX_NATIVE_PATH for the local queue integration")
+	}
+	f, work, _ := agyFixture(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, key := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "APPDATA", "LOCALAPPDATA"} {
+		t.Setenv(key, home)
+	}
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		t.Setenv(key, "http://127.0.0.1:9")
+	}
+	profile := filepath.Join(home, ".codex")
+	t.Setenv("CODEX_HOME", profile)
+	dir := filepath.Join(profile, "sessions", "2026", "12", "05")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := filepath.EvalSymlinks(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := core.NewID()
+	meta := map[string]any{"timestamp": "2026-12-05T00:00:00Z", "type": "session_meta", "payload": map[string]any{"id": id, "timestamp": "2026-12-05T00:00:00Z", "cwd": work, "originator": "codex_cli_rs", "cli_version": "0.172.0", "source": "cli", "model_provider": "openai", "base_instructions": map[string]string{"text": "offline fixture"}}}
+	b, _ := json.Marshal(meta)
+	if err := os.WriteFile(filepath.Join(dir, "rollout-2026-12-05T00-00-00-"+id+".jsonl"), append(b, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.g.config.Projects[0].AllowedHarnesses = []string{"claude", "codex"}
+	f.g.config.Runtime.CodexExecutable = binary
+	req := core.NotifyRequest{ID: core.NewID(), User: "member", Native: id, Harness: "codex", NativeProfile: profile, CWD: work, HolderPID: os.Getpid(), Title: "local queue", Summary: "start"}
+	req.HolderStarted, _ = process.StartTime(req.HolderPID)
+	open := f.g.Notify(context.Background(), req)
+	if !open.OK {
+		t.Fatal(open.Error)
+	}
+	record, _, _ := f.s.AdoptedTopicByNative(id)
+	msg := core.Message{ID: "om_denied", ChatID: open.ChatID, ChatType: "p2p", SenderID: "owner", ThreadID: open.ThreadID, RootID: open.RootMessageID, Text: "not this topic owner", Time: time.Now().UnixMilli()}
+	f.send(msg)
+	if _, _, found, _ := f.s.Forwarded(record.Room, msg.ID); found {
+		t.Fatal("other DM user was queued")
+	}
+	msg.SenderID = "member"
+	msg.ID = "om_codex_owner"
+	msg.Text = "queue for owner"
+	f.send(msg)
+	_, status, found, err := f.s.Forwarded(record.Room, msg.ID)
+	if err != nil || !found || status != store.InputForwarded || f.starts.Load() != 0 {
+		t.Fatal("queue delivery", found, status, err, f.starts.Load())
+	}
+	reply := core.TopicReplyRequest{ID: core.NewID(), Native: id, Harness: "agy", MessageID: msg.ID, Text: "answer"}
+	if result := f.g.TopicReply(context.Background(), reply); result.OK {
+		t.Fatal("accepted reply from different harness")
+	}
+	reply.Harness = "codex"
+	if result := f.g.TopicReply(context.Background(), reply); !result.OK {
+		t.Fatal(result.Error)
+	}
+}
+
+func TestAdoptedDispatchPausesOnOwnershipReadOrReleaseFailure(t *testing.T) {
+	for _, name := range []string{"current session", "adoption record", "holder release"} {
+		t.Run(name, func(t *testing.T) {
+			f, work, id := adoptFixture(t)
+			result := f.g.Attach(context.Background(), core.AttachRequest{ID: core.NewID(), User: "member", Native: id, CWD: work, HolderPID: 1 << 30})
+			if !result.OK {
+				t.Fatal(result.Error)
+			}
+			room, ok := f.g.roomFromKey(result.Room)
+			if !ok {
+				t.Fatal("no adopted room")
+			}
+			var sql string
+			switch name {
+			case "current session":
+				sql = "ALTER TABLE sessions RENAME TO unavailable_sessions"
+			case "adoption record":
+				sql = "ALTER TABLE adopted_topics RENAME TO unavailable_adoption"
+			case "holder release":
+				sql = "CREATE TRIGGER cannot_release BEFORE UPDATE OF holder_pid ON adopted_topics BEGIN SELECT RAISE(ABORT,'unavailable'); END"
+			}
+			if _, err := f.s.DB.Exec(sql); err != nil {
+				t.Fatal(err)
+			}
+			if !f.g.adoptionHold(room) {
+				t.Fatal("read failure was treated as released ownership")
+			}
+			if err := f.g.dispatch(room); err != nil || f.starts.Load() != 0 {
+				t.Fatalf("dispatch %v, workers %d", err, f.starts.Load())
+			}
+		})
+	}
+}

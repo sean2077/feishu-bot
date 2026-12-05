@@ -22,7 +22,7 @@ var envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // USERPROFILE are deliberately excluded; the service manager provides them.
 var runtimeEnvAllowlist = []string{
 	"TZ", "PATH", "LANG", "LC_ALL",
-	"CLAUDE_CONFIG_DIR",
+	"CLAUDE_CONFIG_DIR", "CODEX_HOME",
 	"CLAUDE_CODE_GIT_BASH_PATH",
 	"CLAUDE_CODE_AUTO_COMPACT_WINDOW",
 	"CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
@@ -105,7 +105,9 @@ func credentialNames(c core.Config) []string {
 		}
 	}
 	add(c.AppSecretEnv)
-	add(c.Model.TokenEnv)
+	if c.UsesHarness("claude") {
+		add(c.Model.TokenEnv)
+	}
 	for _, project := range c.Projects {
 		for _, action := range project.Actions {
 			for _, source := range action.Env {
@@ -113,9 +115,11 @@ func credentialNames(c core.Config) []string {
 			}
 		}
 	}
-	for _, source := range c.Model.ExtraHeaders {
-		if strings.HasPrefix(source, "env:") {
-			add(strings.TrimPrefix(source, "env:"))
+	if c.UsesHarness("claude") {
+		for _, source := range c.Model.ExtraHeaders {
+			if strings.HasPrefix(source, "env:") {
+				add(strings.TrimPrefix(source, "env:"))
+			}
 		}
 	}
 	sort.Strings(names)

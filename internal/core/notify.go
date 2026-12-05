@@ -45,6 +45,7 @@ type NotifyRequest struct {
 	ConfigPath      string `json:"configPath,omitempty"`
 	MessagingSocket string `json:"messagingSocket,omitempty"`
 	MessagingToken  string `json:"messagingToken,omitempty"`
+	NativeProfile   string `json:"nativeProfile,omitempty"`
 	AgyLSAddress    string `json:"agyLsAddress,omitempty"`
 	AgyCSRFToken    string `json:"agyCsrfToken,omitempty"`
 	AgyBin          string `json:"agyBin,omitempty"`

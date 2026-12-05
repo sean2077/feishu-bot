@@ -84,8 +84,8 @@ func (g *Gateway) usageReport(r core.Room) (core.Args, error) {
 		return nil, e
 	}
 	defer tx.Rollback()
-	session := ""
-	e = tx.QueryRow("SELECT id FROM sessions WHERE room=? AND state='open'", r.Key).Scan(&session)
+	var session, harness string
+	e = tx.QueryRow("SELECT id,harness FROM sessions WHERE room=? AND state='open'", r.Key).Scan(&session, &harness)
 	if e != nil && e != sql.ErrNoRows {
 		return nil, e
 	}
@@ -191,7 +191,11 @@ func (g *Gateway) usageReport(r core.Room) (core.Args, error) {
 	if since.Valid {
 		start = since.Int64
 	}
-	return core.Args{"session": nullString(session), "scope": "sdk_result_main_loop", "since": start, "historyIncomplete": session != "" && (!since.Valid || prior.Int64 != 0 || pending > 0), "pendingResults": pending, "unidentifiedResults": unidentified.Int64 != 0, "latest": latest, "cumulative": core.Args{"results": results, "usage": usage, "reportedSubtotal": subtotal, "missing": missing, "models": modelValue, "modelsTruncated": truncated}, "cost": nil, "contextOccupancy": nil}, nil
+	scope := "sdk_result_main_loop"
+	if usesTurnProtocol(harness) {
+		scope = "native_turn"
+	}
+	return core.Args{"session": nullString(session), "harness": harness, "scope": scope, "since": start, "historyIncomplete": session != "" && (!since.Valid || prior.Int64 != 0 || pending > 0), "pendingResults": pending, "unidentifiedResults": unidentified.Int64 != 0, "latest": latest, "cumulative": core.Args{"results": results, "usage": usage, "reportedSubtotal": subtotal, "missing": missing, "models": modelValue, "modelsTruncated": truncated}, "cost": nil, "contextOccupancy": nil}, nil
 }
 func (g *Gateway) usageReply(r core.Room, arg string) (string, error) {
 	if arg != "" && arg != "--json" {
@@ -208,7 +212,11 @@ func (g *Gateway) usageReply(r core.Room, arg string) (string, error) {
 	if report["session"] == nil {
 		return "本聊天尚无会话或用量记录。查询不会创建会话、启动 Worker 或调用模型。", nil
 	}
-	lines := []string{"**本会话使用量**", "会话：`" + fmt.Sprint(report["session"]) + "`", "统计起点：" + timeLabel(report["since"]), "口径：SDK result.usage，主循环每轮的已报告用量，不含子代理；不是当前上下文占用或账单。"}
+	source := "口径：SDK result.usage，主循环每轮的已报告用量，不含子代理；不是当前上下文占用或账单。"
+	if report["scope"] == "native_turn" {
+		source = "当前后端未报告可按本轮核对的 token 用量，显示为未知。"
+	}
+	lines := []string{"**本会话使用量**", "会话：`" + fmt.Sprint(report["session"]) + "`", "统计起点：" + timeLabel(report["since"]), source}
 	if boolArg(report, "historyIncomplete") {
 		lines = append(lines, "历史或采集记录存在缺口，下面仅列已保存观测，不能当作完整历史总量。")
 	}

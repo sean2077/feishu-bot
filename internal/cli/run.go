@@ -34,16 +34,16 @@ feishu-bot maintenance ack-uncertain [--config path] --before RFC3339|unix-ms
 feishu-bot session run --session FULL_SESSION_ID [--config path] [--env-file path]
 feishu-bot attach [--config path] [--user OPEN_ID] [--title TEXT]
                   [--summary-file path|- | --from-transcript] [--native ID]
-                  [--holder-pid PID] [--harness claude|agy] [--cwd path]
+                  [--holder-pid PID] [--harness claude|agy|codex] [--cwd path]
                   [--transcript-path path] [--name NAME] [--quiet|-q] [--json]
 feishu-bot notify [--config path] [--summary-file path|- | --from-transcript | --arm-next-stop]
                   [--title TEXT] [--native ID] [--holder-pid PID] [--user OPEN_ID]
-                  [--harness claude|agy] [--cwd path] [--transcript-path path]
+                  [--harness claude|agy|codex] [--cwd path] [--transcript-path path]
                   [--name NAME] [--quiet|-q] [--json]
-feishu-bot topic reply [--config path] [--native ID] [--harness claude|agy]
+feishu-bot topic reply [--config path] [--native ID] [--harness claude|agy|codex]
                        --message-id om_xxx (--text-file -|path | --from-transcript)
                        [--transcript-path path] [--quiet|-q] [--json]
-feishu-bot hook claude|agy prompt|pre-invocation|stop [--config path]
+feishu-bot hook claude|agy|codex prompt|pre-invocation|stop [--config path]
 feishu-bot topics [--config path] [--native ID] [--json]
 feishu-bot action <operation> '<parameters-json>'
 feishu-bot context
@@ -56,14 +56,14 @@ Feedback export contains user questions, answer summaries and open_ids;
 treat the output as sensitive.
 
 Doctor is offline by default. --probe-feishu reads application identity;
---probe sends a potentially billable model request. Neither verifies live collaboration.
+--probe sends a potentially billable request to the Claude Messages endpoint when enabled.
 --verify-chat explicitly sends a test card/file and waits for authorized confirmation;
 stop the local service first. It never starts a model or changes chat authorization.
 On Linux and Windows, daemon install copies this binary into a work directory,
 writes service.env, registers a logon service and starts it with no launcher scripts.
 On macOS, use run in the foreground or with your own service manager.
-Linux / macOS / Windows: one Go service starts native Claude Code sessions on demand
-and reuses their processes between messages. Node.js is not a runtime dependency.
+Linux / macOS / Windows: one Go service starts the selected Claude Code, Codex or agy
+CLI on demand and reuses warm processes between messages.
 `
 
 type exitCodeError struct {
@@ -282,7 +282,7 @@ func initialize(path string, out io.Writer) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	_, err = fmt.Fprintf(out, "Created %s.\nFill in application, chat, member and model settings; set credentials in the service environment.\nRun feishu-bot doctor --config <path> for local checks.\nExplicitly opt in to --probe-feishu for bot identity and --probe for a potentially billable model request.\nVerify messages, card callbacks and file delivery in an authorized test chat.\nSee docs/deployment.md and docs/validation.md.\n", path)
+	_, err = fmt.Fprintf(out, "Created %s.\nFill in application, chat and member settings. Configure the Claude model endpoint or select an installed Codex/agy CLI.\nRun feishu-bot doctor --config <path> for local checks.\nExplicitly opt in to --probe-feishu for bot identity and --probe for a potentially billable model request.\nVerify messages, card callbacks and file delivery in an authorized test chat.\nSee docs/deployment.md and docs/validation.md.\n", path)
 	return err
 }
 

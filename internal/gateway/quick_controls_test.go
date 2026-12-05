@@ -428,7 +428,7 @@ func TestQuickStopAllowsRequester(t *testing.T) {
 	w := f.worker()
 	d := f.delivery(w)
 	r := f.room()
-	card := DisplayCard("fixture", "reply", f.g.quickTurnControls(r, d.SessionID, d.UUID, "", "member")...)
+	card := DisplayCard("fixture", "reply", f.g.quickTurnControls(r, d.SessionID, d.UUID, "", "member", "claude")...)
 	if err := f.g.bindQuickControls("bound-card", card); err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +448,7 @@ func TestQuickStopRejectsOtherMemberAndAllowsAdmin(t *testing.T) {
 	w := f.worker()
 	d := f.delivery(w)
 	r := f.room()
-	card := DisplayCard("fixture", "reply", f.g.quickTurnControls(r, d.SessionID, d.UUID, "", "member")...)
+	card := DisplayCard("fixture", "reply", f.g.quickTurnControls(r, d.SessionID, d.UUID, "", "member", "claude")...)
 	if err := f.g.bindQuickControls("bound-card", card); err != nil {
 		t.Fatal(err)
 	}
@@ -502,7 +502,7 @@ func TestQuickStopRejectsTamperedRequester(t *testing.T) {
 	w := f.worker()
 	d := f.delivery(w)
 	r := f.room()
-	card := DisplayCard("fixture", "reply", f.g.quickTurnControls(r, d.SessionID, d.UUID, "", "member")...)
+	card := DisplayCard("fixture", "reply", f.g.quickTurnControls(r, d.SessionID, d.UUID, "", "member", "claude")...)
 	value := testQuickValue(t, f.g, card, "stop")
 	token := stringArg(value, "quick_control")
 	payload, signature, ok := strings.Cut(token, ".")

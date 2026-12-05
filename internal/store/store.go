@@ -73,7 +73,7 @@ func OpenExisting(path string) (*Store, error) {
 		return nil, err
 	}
 	var version int
-	if err := s.DB.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 5 {
+	if err := s.DB.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 6 {
 		s.Close()
 		return nil, fmt.Errorf("open existing state: schema %d is not current", version)
 	}
@@ -178,8 +178,8 @@ func (s *Store) initialize() error {
 	if err := s.DB.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version > 5 {
-		return fmt.Errorf("state schema %d is newer than supported schema 5", version)
+	if version > 6 {
+		return fmt.Errorf("state schema %d is newer than supported schema 6", version)
 	}
 	return s.Transaction(context.Background(), func(tx *sql.Tx) error {
 		if _, err := tx.Exec(schema); err != nil {
@@ -192,6 +192,8 @@ func (s *Store) initialize() error {
 			return err
 		}
 		for _, col := range []struct{ table, name, decl string }{
+			{"sessions", "harness", "TEXT NOT NULL DEFAULT 'claude' CHECK(harness IN ('claude','codex','agy'))"},
+			{"sessions", "harness_model", "TEXT NOT NULL DEFAULT ''"},
 			{"inbox", "launch_notice", "INTEGER NOT NULL DEFAULT 0"}, {"receipts", "sender", "TEXT"}, {"session_launch_identity", "config_override", "INTEGER NOT NULL DEFAULT 1"},
 			{"outbox", "card", "TEXT"}, {"outbox", "origins", "TEXT NOT NULL DEFAULT '[]'"}, {"outbox", "file_name", "TEXT"}, {"outbox", "file_path", "TEXT"},
 			{"outbox", "delivery_key", "TEXT"}, {"outbox", "initial_card", "TEXT"}, {"outbox", "retry_count", "INTEGER NOT NULL DEFAULT 0"}, {"outbox", "retry_after", "INTEGER NOT NULL DEFAULT 0"},
@@ -201,6 +203,7 @@ func (s *Store) initialize() error {
 			{"adopted_topics", "last_active", "INTEGER NOT NULL DEFAULT 0"},
 			{"adopted_topics", "settings_path", "TEXT NOT NULL DEFAULT ''"}, {"adopted_topics", "effort", "TEXT NOT NULL DEFAULT ''"}, {"adopted_topics", "model_arg", "TEXT NOT NULL DEFAULT ''"},
 			{"adopted_topics", "harness", "TEXT NOT NULL DEFAULT ''"},
+			{"adopted_topics", "offline_takeover", "INTEGER NOT NULL DEFAULT 0"},
 			{"action_runs", "requester", "TEXT"}, {"action_runs", "request_context", "TEXT"},
 			{"action_runs", "request", "TEXT"}, {"action_runs", "approver", "TEXT"}, {"action_runs", "taint_request", "TEXT"}, {"action_runs", "approval", "TEXT"},
 			{"requests", "requester", "TEXT"}, {"requests", "request_context", "TEXT"},
@@ -233,6 +236,13 @@ func (s *Store) initialize() error {
 				}
 			}
 		}
+		// Before schema 6, ordinary sessions were Claude and only an adoption
+		// could refer to another harness. Keep that identity across the upgrade.
+		if version < 6 {
+			if _, err := tx.Exec(`UPDATE sessions SET harness=a.harness FROM adopted_topics a WHERE a.session=sessions.id AND a.harness IN ('agy','codex')`); err != nil {
+				return err
+			}
+		}
 		// Retention rechecks each candidate against the durable outbox inside
 		// its transaction. Index all three reference forms rather than copying
 		// or scanning every outstanding output for each card.
@@ -255,7 +265,7 @@ CREATE INDEX IF NOT EXISTS outbox_kind_at ON outbox(kind,at);`); err != nil {
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec("PRAGMA user_version=5")
+		_, err = tx.Exec("PRAGMA user_version=6")
 		return err
 	})
 }
@@ -276,41 +286,70 @@ type scanner interface{ Scan(...any) error }
 func sessionRow(r scanner) (core.Session, error) {
 	var s core.Session
 	var cc sql.NullString
-	err := r.Scan(&s.ID, &s.RoomKey, &cc, &s.State, &s.CreatedAt)
+	err := r.Scan(&s.ID, &s.RoomKey, &cc, &s.State, &s.CreatedAt, &s.Harness, &s.HarnessModel)
 	s.CCID = cc.String
 	return s, err
 }
 
-const sessionCols = "id,room,cc,state,created"
+const sessionCols = "id,room,cc,state,created,harness,harness_model"
 
 func (s *Store) Session(room string) (core.Session, error) {
+	return s.SessionForHarness(room, "claude")
+}
+
+// SessionForHarness uses the default only when opening a room for the first time.
+func (s *Store) SessionForHarness(room, defaultHarness string) (core.Session, error) {
 	var result core.Session
 	err := s.Transaction(context.Background(), func(tx *sql.Tx) error {
 		r, err := sessionRow(tx.QueryRow("SELECT "+sessionCols+" FROM sessions WHERE room=? AND state='open'", room))
 		if err == sql.ErrNoRows {
-			r, err = newSession(tx, room)
+			r, err = newSession(tx, room, defaultHarness)
 		}
 		result = r
 		return err
 	})
 	return result, err
 }
-func newSession(tx *sql.Tx, room string) (core.Session, error) {
-	s := core.Session{ID: core.NewID(), RoomKey: room, State: "open", CreatedAt: time.Now().UnixMilli()}
+func newSession(tx *sql.Tx, room, harness string) (core.Session, error) {
+	s := core.Session{Harness: harness, ID: core.NewID(), RoomKey: room, State: "open", CreatedAt: time.Now().UnixMilli()}
 	if _, err := tx.Exec("UPDATE sessions SET state='archived' WHERE room=? AND state='open'", room); err != nil {
 		return s, err
 	}
-	if _, err := tx.Exec("INSERT INTO sessions(id,room,cc,state,created) VALUES(?,?,NULL,?,?)", s.ID, room, s.State, s.CreatedAt); err != nil {
+	if _, err := tx.Exec("INSERT INTO sessions(id,room,cc,state,created,harness) VALUES(?,?,NULL,?,?,?)", s.ID, room, s.State, s.CreatedAt, harness); err != nil {
 		return s, err
 	}
 	_, err := tx.Exec("INSERT INTO usage_coverage(session,room,started,prior_unknown) VALUES(?,?,?,0)", s.ID, room, s.CreatedAt)
 	return s, err
 }
 func (s *Store) NewSession(room string) (core.Session, error) {
+	return s.NewHarnessSession(room, "claude")
+}
+
+func (s *Store) NewHarnessSession(room, harness string) (core.Session, error) {
 	var result core.Session
-	err := s.Transaction(context.Background(), func(tx *sql.Tx) error { var e error; result, e = newSession(tx, room); return e })
+	err := s.Transaction(context.Background(), func(tx *sql.Tx) error { var e error; result, e = newSession(tx, room, harness); return e })
 	return result, err
 }
+
+// SetHarnessModel records a native choice only while the same chat session is active.
+func (s *Store) SetHarnessModel(room, session, harness, id string) error {
+	if id != "" && !core.ValidModelIdentifier(id) {
+		return errors.New("无效的原生模型 ID")
+	}
+	result, err := s.DB.Exec("UPDATE sessions SET harness_model=? WHERE room=? AND id=? AND state='open' AND harness=? AND harness IN ('codex','agy')", id, room, session, harness)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errors.New("原生会话已变更")
+	}
+	return nil
+}
+
 func (s *Store) ListSessions(room string) ([]core.Session, error) {
 	rows, err := s.DB.Query("SELECT "+sessionCols+" FROM sessions WHERE room=? AND (state='open' OR id IN (SELECT id FROM sessions WHERE room=? ORDER BY created DESC,id DESC LIMIT 20)) ORDER BY created DESC,id DESC", room, room)
 	if err != nil {

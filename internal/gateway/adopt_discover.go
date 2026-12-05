@@ -33,6 +33,9 @@ type liveHolder struct {
 // messages. A live terminal without a relay credential still owns the session:
 // the gateway queues its input but must never start a second writer.
 func (h liveHolder) relay() bool {
+	if h.Harness == "codex" {
+		return h.PID > 0
+	}
 	if h.Harness == "agy" {
 		return h.AgyLSAddress != "" && h.AgyCSRFToken != ""
 	}
@@ -40,6 +43,9 @@ func (h liveHolder) relay() bool {
 }
 
 func (h liveHolder) endpoint(nativeID string) adoptEndpoint {
+	if h.Harness == "codex" {
+		return adoptEndpoint{Harness: "codex", Native: nativeID}
+	}
 	if h.Harness == "agy" {
 		return adoptEndpoint{
 			Harness:      "agy",
@@ -83,12 +89,18 @@ func (g *Gateway) discoverAdoptedHolder(record store.AdoptedTopic) (liveHolder, 
 	g.discoverMu.Lock()
 	cached, ok := g.discoverCache[record.Native]
 	g.discoverMu.Unlock()
-	if ok && now.Sub(cached.at) < holderDiscoveryTTL {
+	if ok && now.Sub(cached.at) < holderDiscoveryTTL && (!cached.found || g.holderAlive(store.AdoptedTopic{HolderPID: cached.holder.PID, HolderStarted: cached.holder.Started})) {
 		return cached.holder, cached.found
 	}
 	var holder liveHolder
 	var found bool
-	if record.EffectiveHarness() == "agy" {
+	if record.EffectiveHarness() == "codex" {
+		entry, started, live := native.FindLivePaneEntry("", "codex", record.Native, 0, 0)
+		if live {
+			holder = liveHolder{PID: entry.PID, Started: started, Harness: "codex"}
+			found = true
+		}
+	} else if record.EffectiveHarness() == "agy" {
 		holder, found = discoverAgyHolder(record.Native)
 	} else {
 		holder, found = discoverLiveHolder(record.Native, readProcessEnvironment)

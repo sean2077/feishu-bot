@@ -106,6 +106,12 @@ func explainRoute(c core.Config, o Options) core.Args {
 			view["sessionScope"] = r.SessionScope
 		}
 		if p, ok := c.Project(r.ProjectID); ok {
+			view["defaultHarness"] = p.EffectiveDefaultHarness()
+			allowed := p.AllowedHarnesses
+			if len(allowed) == 0 {
+				allowed = []string{p.EffectiveDefaultHarness()}
+			}
+			view["allowedHarnesses"] = allowed
 			view["permissionMode"] = p.PermissionMode
 			view["modelProfile"] = p.ModelProfile
 			promptView := core.Args{"configured": false}
@@ -211,9 +217,12 @@ func runConfigExplain(ctx context.Context, o Options, out io.Writer) error {
 		return err
 	}
 	envDetail := ""
+	if allowed, ok := view["allowedHarnesses"].([]string); ok {
+		envDetail = fmt.Sprintf("Default harness: %v\nAllowed harnesses: %s\n", view["defaultHarness"], strings.Join(allowed, ", "))
+	}
 	if names, ok := view["projectEnv"].([]string); ok {
 		passthrough, _ := view["projectEnvPassthrough"].([]string)
-		envDetail = fmt.Sprintf("Project env names: %s\nProject env passthrough: %s\n", listNames(names), listNames(passthrough))
+		envDetail += fmt.Sprintf("Project env names: %s\nProject env passthrough: %s\n", listNames(names), listNames(passthrough))
 		if settings, ok := view["settingsFile"].(string); ok {
 			envDetail += "Settings file: " + settings + "\n"
 		}

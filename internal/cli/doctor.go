@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -23,6 +22,7 @@ import (
 	"github.com/sean2077/feishu-bot/internal/native"
 	"github.com/sean2077/feishu-bot/internal/process"
 	"github.com/sean2077/feishu-bot/internal/store"
+	"github.com/sean2077/feishu-bot/internal/workspace"
 )
 
 type Diagnostic struct {
@@ -71,17 +71,19 @@ func deploymentChecks(c core.Config) []Diagnostic {
 	}
 	check("tenantId", c.TenantID)
 	check("appId", c.AppID)
-	check("model.model", c.Model.Model)
-	check("model.smallModel", c.Model.SmallModel)
-	u, _ := url.Parse(c.Model.BaseURL)
-	host := ""
-	if u != nil {
-		host = strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	}
-	for _, domain := range []string{"example", "invalid", "example.com", "example.net", "example.org"} {
-		if host == domain || strings.HasSuffix(host, "."+domain) {
-			unfinished = append(unfinished, "model.baseUrl")
-			break
+	if c.UsesHarness("claude") {
+		check("model.model", c.Model.Model)
+		check("model.smallModel", c.Model.SmallModel)
+		u, _ := url.Parse(c.Model.BaseURL)
+		host := ""
+		if u != nil {
+			host = strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+		}
+		for _, domain := range []string{"example", "invalid", "example.com", "example.net", "example.org"} {
+			if host == domain || strings.HasSuffix(host, "."+domain) {
+				unfinished = append(unfinished, "model.baseUrl")
+				break
+			}
 		}
 	}
 	for i, p := range c.Projects {
@@ -127,7 +129,10 @@ func deploymentChecks(c core.Config) []Diagnostic {
 		}
 	}
 	checks = append(checks, Diagnostic{Name: "allowOtherBots group bindings", OK: allowOtherBotsExplicit, Detail: "allowOtherBots requires an explicit group chatId; it never applies to the wildcard binding or a DM."})
-	names := []string{c.AppSecretEnv, c.Model.TokenEnv}
+	names := []string{c.AppSecretEnv}
+	if c.UsesHarness("claude") {
+		names = append(names, c.Model.TokenEnv)
+	}
 	seen := map[string]bool{}
 	for _, p := range c.Projects {
 		for _, a := range p.Actions {
@@ -144,6 +149,9 @@ func deploymentChecks(c core.Config) []Diagnostic {
 		value := os.Getenv(name)
 		ok := strings.TrimSpace(value) != "" && !placeholder(value)
 		checks = append(checks, Diagnostic{Name: "credential " + name, OK: ok, Detail: "Credential presence only; value is not displayed."})
+	}
+	if !c.UsesHarness("claude") {
+		return checks
 	}
 	h, err := config.ModelHeaders(c)
 	if err == nil {
@@ -284,6 +292,10 @@ func permissionModeChecks(c core.Config) []Diagnostic {
 func projectModelProfileChecks(c core.Config) []Diagnostic {
 	var checks []Diagnostic
 	for _, p := range c.Projects {
+		if !p.AllowsHarness("claude") {
+			checks = append(checks, Diagnostic{Name: "project " + p.ID + " native model", OK: true, Detail: "The selected CLI supplies its models and auto-compaction settings. Claude model profiles and autoCompactWindow apply only to Claude."})
+			continue
+		}
 		detail := "No project default; sessions without a selection use the deployment model."
 		if p.ModelProfile == "default" {
 			detail = "Project default: default (deployment model)."
@@ -424,37 +436,6 @@ func uncertainSummaryDetail(summary store.UncertainSummary) string {
 		summary.Outbox.Count, summary.Outbox.RoomCount, oldest(summary.Outbox))
 }
 
-type cappedWriter struct {
-	bytes.Buffer
-	limit int
-}
-
-func (w *cappedWriter) Write(p []byte) (int, error) {
-	n := len(p)
-	if w.Len() < w.limit {
-		remaining := w.limit - w.Len()
-		if len(p) > remaining {
-			p = p[:remaining]
-		}
-		w.Buffer.Write(p)
-	}
-	return n, nil
-}
-func versionCommand(ctx context.Context, program string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	cmd := exec.Command(program, args...)
-	b := &cappedWriter{limit: 4096}
-	cmd.Stdout = b
-	cmd.Stderr = b
-	if err := process.Run(ctx, cmd); err != nil {
-		if errors.Is(err, process.ErrUnconfirmed) {
-			return "", errors.New("version check process termination unconfirmed; inspect the configured executable")
-		}
-		return "", errors.New("executable failed its version check")
-	}
-	return strings.TrimSpace(b.String()), nil
-}
 func RunDoctor(ctx context.Context, c core.Config, probe, probeFeishu bool) DoctorReport {
 	checks := append(deploymentChecks(c), projectEnvChecks(c)...)
 	checks = append(checks, projectSettingsChecks(c)...)
@@ -479,23 +460,36 @@ func RunDoctor(ctx context.Context, c core.Config, probe, probeFeishu bool) Doct
 		}
 		r.Checks = append(r.Checks, Diagnostic{Name: name, OK: err == nil, Detail: detail})
 	}
-	add("Git", func() (string, error) { return versionCommand(ctx, "git", "--version") })
-	add("Claude Code", func() (string, error) {
-		program := c.Runtime.ClaudeExecutable
-		if program == "" {
-			program = "claude"
+	add("Git", func() (string, error) { return process.CheckCommand(ctx, nil, "git", "--version") })
+	if c.UsesHarness("claude") {
+		add("Claude Code", func() (string, error) {
+			program := c.Runtime.ClaudeExecutable
+			if program == "" {
+				program = "claude"
+			}
+			v, e := process.CheckCommand(ctx, nil, program, "--version")
+			r.Native = native.Compatibility(v)
+			if e != nil || r.Native.Status == "unavailable" {
+				return "", errors.New("install native Claude Code or set runtime.claudeExecutable to a working executable")
+			}
+			return fmt.Sprintf("Actual %s; protocol fixture %s; compatibility %s. Version identity only; native protocol was not executed.", r.Native.Actual, r.Native.Tested, r.Native.Status), nil
+		})
+	}
+	for _, h := range []string{"codex", "agy"} {
+		if !c.UsesHarness(h) {
+			continue
 		}
-		v, e := versionCommand(ctx, program, "--version")
-		r.Native = native.Compatibility(v)
-		if e != nil || r.Native.Status == "unavailable" {
-			return "", errors.New("install native Claude Code or set runtime.claudeExecutable to a working executable")
-		}
-		return fmt.Sprintf("Actual %s; protocol fixture %s; compatibility %s. Version identity only; native protocol was not executed.", r.Native.Actual, r.Native.Tested, r.Native.Status), nil
-	})
-	if runtime.GOOS == "windows" && os.Getenv("CLAUDE_CODE_GIT_BASH_PATH") != "" {
+		add(h+" CLI", func() (string, error) {
+			if err := native.CheckHarnessProtocol(ctx, c, h); err != nil {
+				return "", err
+			}
+			return "Transport subcommand available; authentication and protocol were not exercised.", nil
+		})
+	}
+	if c.UsesHarness("claude") && runtime.GOOS == "windows" && os.Getenv("CLAUDE_CODE_GIT_BASH_PATH") != "" {
 		add("configured Git Bash", func() (string, error) {
 			p := os.Getenv("CLAUDE_CODE_GIT_BASH_PATH")
-			v, e := versionCommand(ctx, p, "--version")
+			v, e := process.CheckCommand(ctx, nil, p, "--version")
 			if e != nil || !strings.EqualFold(filepath.Base(p), "bash.exe") || !strings.Contains(v, "GNU bash, version") {
 				return "", errors.New("CLAUDE_CODE_GIT_BASH_PATH must point to working Git for Windows bash.exe")
 			}
@@ -534,21 +528,26 @@ func RunDoctor(ctx context.Context, c core.Config, probe, probeFeishu bool) Doct
 			}
 		}
 		if p.NativeConfig == "inherit" {
-			add(p.ID+" inherited native configuration", func() (string, error) {
-				dir := os.Getenv("CLAUDE_CONFIG_DIR")
-				if dir == "" {
-					home, e := os.UserHomeDir()
-					if e != nil {
-						return "", e
+			for _, h := range []string{"claude", "codex", "agy"} {
+				if !p.AllowsHarness(h) {
+					continue
+				}
+				name := p.ID + " inherited native configuration"
+				if h != "claude" {
+					name = p.ID + " inherited " + h + " configuration"
+				}
+				add(name, func() (string, error) {
+					home, err := os.UserHomeDir()
+					if err != nil {
+						return "", err
 					}
-					dir = filepath.Join(home, ".claude")
-				}
-				st, e := os.Stat(dir)
-				if e != nil || !st.IsDir() {
-					return "", errors.New("inherited Claude configuration directory must exist")
-				}
-				return "Directory exists; hooks, MCP and plugins were not executed.", nil
-			})
+					_, _, err = workspace.NativeProfile(h, home)
+					if err != nil {
+						return "", err
+					}
+					return "Directory exists; credentials and native tools were not exercised.", nil
+				})
+			}
 		}
 		for _, a := range p.Actions {
 			add("action "+p.ID+"/"+a.ID, func() (string, error) {
@@ -594,9 +593,15 @@ func RunDoctor(ctx context.Context, c core.Config, probe, probeFeishu bool) Doct
 			r.Verification["configuration"] = "failed"
 		}
 	}
-	r.Verification["nativeExecutable"] = "failed"
-	if r.Native.Actual != "" {
-		r.Verification["nativeExecutable"] = "passed"
+	r.Verification["nativeExecutable"] = "passed"
+	for _, check := range r.Checks {
+		if (check.Name == "Claude Code" || check.Name == "codex CLI" || check.Name == "agy CLI") && !check.OK {
+			r.Verification["nativeExecutable"] = "failed"
+		}
+	}
+	if !c.UsesHarness("claude") {
+		r.Native.Status = "not_configured"
+		r.Verification["model"] = "not_applicable"
 	}
 	r.Storage = inspectStorage(ctx, c.DataDir)
 	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -618,7 +623,7 @@ func RunDoctor(ctx context.Context, c core.Config, probe, probeFeishu bool) Doct
 			r.Checks = append(r.Checks, Diagnostic{Name: "Feishu identity probe", OK: e == nil, Detail: detail})
 		}
 	}
-	if probe {
+	if probe && c.UsesHarness("claude") {
 		ready := true
 		for _, check := range deploymentChecks(c) {
 			ready = ready && check.OK
