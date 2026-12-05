@@ -121,7 +121,7 @@ func (g *Gateway) notifyValidation(req core.NotifyRequest) (core.Project, string
 		return core.Project{}, "", notifyError(core.NotifyErrorInvalidRequest, "本地会话 ID 无效")
 	}
 	harness, ok := validRequestHarness(req.Harness)
-	if !ok {
+	if !ok || (harness == "codex" && !core.ValidCodexThreadID(req.Native)) {
 		return core.Project{}, "", notifyError(core.NotifyErrorInvalidRequest, "不支持的本地客户端类型")
 	}
 	if req.HolderPID < 0 || req.HolderStarted < 0 {
@@ -135,13 +135,16 @@ func (g *Gateway) notifyValidation(req core.NotifyRequest) (core.Project, string
 	if !ok || project.NativeConfig != "inherit" {
 		return core.Project{}, "", notifyError(core.NotifyErrorNotConfigured, "notify 要求项目的 nativeConfig 为 inherit")
 	}
+	if harness == "codex" && !project.AllowsHarness(harness) {
+		return core.Project{}, "", notifyError(core.NotifyErrorNotConfigured, "此项目未启用 Codex")
+	}
 	return project, harness, nil
 }
 
 func (g *Gateway) notifyWork(req core.NotifyRequest, harness, expected string) (string, string, *core.AdoptError) {
-	if harness == "agy" {
+	if harness != "claude" {
 		if strings.TrimSpace(req.CWD) == "" {
-			return "", "", notifyError(core.NotifyErrorInvalidRequest, "agy 会话通知需要有效的工作目录")
+			return "", "", notifyError(core.NotifyErrorInvalidRequest, harness+" 会话通知需要有效的工作目录")
 		}
 		work, err := workspace.PhysicalDirectory(req.CWD)
 		if err != nil {
@@ -235,6 +238,11 @@ func (g *Gateway) Notify(ctx context.Context, req core.NotifyRequest) core.Notif
 		}
 		if record.EffectiveHarness() != harness {
 			return notifyFailure(core.NotifyErrorInvalidRequest, "该原生会话已按不同客户端类型认领")
+		}
+		if harness == "codex" || (harness == "agy" && req.NativeProfile != "") {
+			if _, _, err := terminalLaunchProfile(harness, req.NativeProfile); err != nil {
+				return notifyFailure(core.NotifyErrorInvalidRequest, err.Error())
+			}
 		}
 		if record.State == store.AdoptedArchived {
 			// notify continues in the original topic: restore it in place
@@ -369,6 +377,9 @@ func (g *Gateway) registerNotifyHolder(ctx context.Context, record store.Adopted
 		(fresh.HolderPID != req.HolderPID || fresh.HolderStarted != req.HolderStarted) {
 		return []string{"该会话仍由另一个本地终端持有，未登记本地转递"}
 	}
+	if err = g.upgradeTerminalRegistration(record, req.NativeProfile); err != nil {
+		return []string{"未登记本地转递：" + err.Error()}
+	}
 	if err = g.store.UpdateAdoptionHolder(req.Native, req.HolderPID, req.HolderStarted); err != nil {
 		return []string{"本地持有者写入失败，未登记本地转递"}
 	}
@@ -399,6 +410,10 @@ func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, harn
 	if bad != nil {
 		return core.NotifyResult{OK: false, Error: bad}
 	}
+	configDir, override, configErr := terminalLaunchProfile(harness, req.NativeProfile)
+	if configErr != nil {
+		return notifyFailure(core.NotifyErrorNotConfigured, configErr.Error())
+	}
 	name := adoptDisplayName(req.SessionName, req.Native)
 	warnings := []string{}
 	record, created, err := g.store.BeginAdoption(req.Native, req.User, work, req.HolderPID, req.HolderStarted)
@@ -408,7 +423,7 @@ func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, harn
 		}
 		return notifyFailure(core.NotifyErrorInvalidRequest, "认领意图写入失败")
 	}
-	if harness != "agy" {
+	if harness == "claude" {
 		g.recordAdoptLaunch(req.Native)
 	}
 	if !created {
@@ -429,7 +444,9 @@ func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, harn
 		_ = g.store.DeleteUnsentAdoption(req.Native)
 		return notifyFailure(core.NotifyErrorTransportFailure, "当前传输不支持认领卡片")
 	}
-	rootID, chatID, err := sender.SendUserCard(core.WithDeliveryID(ctx, "notify:"+req.ID+":root"), req.User, attachCardForHarness(harness, name, title, work, req.Native))
+	dm, _ := g.config.DM(req.User)
+	project, _ := g.config.Project(dm.ProjectID)
+	rootID, chatID, err := sender.SendUserCard(core.WithDeliveryID(ctx, "notify:"+req.ID+":root"), req.User, attachCardForHarness(harness, name, title, work, req.Native, project.AllowsHarness(harness) && req.NativeProfile != ""))
 	recordEvidence := func() {
 		if rootID == "" || chatID == "" {
 			return
@@ -453,15 +470,6 @@ func (g *Gateway) notifyCreate(ctx context.Context, req core.NotifyRequest, harn
 		return core.NotifyResult{OK: false, State: store.AdoptedUncertain, ChatID: chatID, RootMessageID: rootID, SessionName: name, Error: notifyError(core.NotifyErrorTransportFailure, "根卡片已发送，但话题房间配置校验失败")}
 	}
 	_ = g.store.SetAdoptionRootEvidence(req.Native, room.Key, rootID)
-	_, configDir, override, configErr := workspace.InheritedConfig()
-	if configErr != nil {
-		if harness == "agy" {
-			configDir, override = work, false
-		} else {
-			_ = g.store.MarkAdoptionUncertain(req.Native)
-			return core.NotifyResult{OK: false, State: store.AdoptedUncertain, ChatID: chatID, RootMessageID: rootID, SessionName: name, Error: notifyError(core.NotifyErrorNotConfigured, "继承 Claude 配置目录不可用")}
-		}
-	}
 	sessionID := core.NewID()
 	now := time.Now().UnixMilli()
 	if err = g.store.BindAdoptionRoot(req.Native, room.Key, rootID, sessionID, configDir, override, now); err != nil {
@@ -541,16 +549,27 @@ func (g *Gateway) TopicReply(ctx context.Context, req core.TopicReplyRequest) co
 		}
 		return core.TopicReplyResult{Error: notifyError(core.NotifyErrorInvalidRequest, "该消息不是本话题已转递的输入")}
 	}
+	unlock, lockErr := g.adoptLocks.lockContext(ctx, req.Native)
+	if lockErr != nil {
+		return core.TopicReplyResult{Error: notifyError(core.NotifyErrorInvalidRequest, "回复已取消")}
+	}
+	defer unlock()
+	if typed, ok := validRequestHarness(req.Harness); !ok || typed != record.EffectiveHarness() {
+		return core.TopicReplyResult{Error: notifyError(core.NotifyErrorInvalidRequest, "本地客户端类型与认领记录不符")}
+	}
 	if record.State != store.AdoptedOpen {
 		return core.TopicReplyResult{Error: notifyError(core.NotifyErrorInvalidRequest, "没有处于 open 状态的认领话题")}
 	}
-	room, ok := g.config.AdoptedTopicRoom(adoptedChatID(record.Room), record.User, record.Root)
-	if !ok || room.Key != record.Room {
+	room, ok := g.roomFromKey(record.Room)
+	if !ok || room.DMUser != record.User || room.Thread != record.Root {
 		return core.TopicReplyResult{Error: notifyError(core.NotifyErrorNotConfigured, "认领话题配置已失效")}
 	}
 	message, status, found, err := g.store.Forwarded(room.Key, req.MessageID)
 	if err != nil || !found {
 		return core.TopicReplyResult{Error: notifyError(core.NotifyErrorInvalidRequest, "该消息不是本话题已转递的输入")}
+	}
+	if message.SenderID != record.User || message.ThreadID != record.Thread || message.RootID != record.Root {
+		return core.TopicReplyResult{Error: notifyError(core.NotifyErrorInvalidRequest, "消息不属于该私聊话题的持有者")}
 	}
 	if status == "done" {
 		return core.TopicReplyResult{Error: notifyError(core.NotifyErrorInvalidRequest, "该消息已回复")}
@@ -560,7 +579,7 @@ func (g *Gateway) TopicReply(ctx context.Context, req core.TopicReplyRequest) co
 	}
 	replyFooter := "\n\n— " + adoptFooter(record.SessionName, record.Native)
 	replyText, truncated := formatBoundedText("", fullText, replyFooter, g.config.Limits.TextChars)
-	replyID, err := g.transport.Send(ctx, room, replyText, room.Thread, "")
+	replyID, err := g.transport.Send(core.WithDeliveryID(ctx, "topic-reply:"+req.Native+":"+req.MessageID), room, replyText, room.Thread, "")
 	if err != nil {
 		if deliveryUncertain(err) {
 			_, _ = g.store.MarkForwarded(room.Key, req.MessageID, "uncertain")

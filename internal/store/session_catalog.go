@@ -47,10 +47,10 @@ func (s *Store) RotateIdleSession(room string, idleMS, now int64) (string, bool,
 	previous := ""
 	rotated := false
 	err := s.Transaction(context.Background(), func(tx *sql.Tx) error {
-		var id string
+		var id, harness string
 		var created int64
 		var at sql.NullInt64
-		err := tx.QueryRow(`SELECT s.id,s.created,a.at FROM sessions s LEFT JOIN session_activity a ON a.session=s.id AND a.room=s.room WHERE s.room=? AND s.state='open'`, room).Scan(&id, &created, &at)
+		err := tx.QueryRow(`SELECT s.id,s.created,a.at,s.harness FROM sessions s LEFT JOIN session_activity a ON a.session=s.id AND a.room=s.room WHERE s.room=? AND s.state='open'`, room).Scan(&id, &created, &at, &harness)
 		if errors.Is(err, sql.ErrNoRows) {
 			// Session(room) will create the first session on this input.
 			return nil
@@ -65,7 +65,7 @@ func (s *Store) RotateIdleSession(room string, idleMS, now int64) (string, bool,
 		if now-last <= idleMS {
 			return nil
 		}
-		if _, err = newSession(tx, room); err != nil {
+		if _, err = newSession(tx, room, harness); err != nil {
 			return err
 		}
 		previous, rotated = id, true
@@ -118,7 +118,7 @@ func (s *Store) SearchSessions(ctx context.Context, room string, q SessionQuery)
 		return nil, false, errors.New("session page limit exceeds 20")
 	}
 	activity := "coalesce(a.at,s.created)"
-	query := `SELECT s.id,s.room,s.cc,s.state,s.created,coalesce(p.profile,''),coalesce(p.name,''),coalesce(p.native_title,''),` + activity + ` FROM sessions s LEFT JOIN session_preferences p ON p.session=s.id AND p.room=s.room LEFT JOIN session_activity a ON a.session=s.id AND a.room=s.room WHERE s.room=?`
+	query := `SELECT s.id,s.room,s.cc,s.state,s.created,s.harness,s.harness_model,coalesce(p.profile,''),coalesce(p.name,''),coalesce(p.native_title,''),` + activity + ` FROM sessions s LEFT JOIN session_preferences p ON p.session=s.id AND p.room=s.room LEFT JOIN session_activity a ON a.session=s.id AND a.room=s.room WHERE s.room=?`
 	values := []any{room}
 	if q.Before > 0 {
 		query += " AND " + activity + "<=?"
@@ -143,7 +143,7 @@ func (s *Store) SearchSessions(ctx context.Context, room string, q SessionQuery)
 	for rows.Next() {
 		var item SessionEntry
 		var cc sql.NullString
-		if err = rows.Scan(&item.ID, &item.RoomKey, &cc, &item.State, &item.CreatedAt, &item.Profile, &item.Name, &item.NativeTitle, &item.LastInputAt); err != nil {
+		if err = rows.Scan(&item.ID, &item.RoomKey, &cc, &item.State, &item.CreatedAt, &item.Harness, &item.HarnessModel, &item.Profile, &item.Name, &item.NativeTitle, &item.LastInputAt); err != nil {
 			return nil, false, err
 		}
 		item.CCID = cc.String

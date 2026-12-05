@@ -19,6 +19,9 @@ import (
 // The test binary doubles as an independent CLI process, so these contracts
 // exercise actual pipes, partial frames, cancellation and process ownership.
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && (os.Args[1] == "app-server" || os.Args[1] == "acp") {
+		os.Exit(fakeManagedHarness(os.Args[1]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "--output-format" {
 		fakeClaude()
 		os.Exit(0)

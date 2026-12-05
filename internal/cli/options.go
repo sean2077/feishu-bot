@@ -348,8 +348,8 @@ func parseHarnessOption(value string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "claude":
 		return "claude", nil
-	case "agy":
-		return "agy", nil
+	case "agy", "codex":
+		return strings.ToLower(strings.TrimSpace(value)), nil
 	default:
 		return "", errInvalidHarness()
 	}
@@ -362,8 +362,8 @@ func parseHook(args []string, o Options) (Options, error) {
 		return o, nil
 	}
 	harness := strings.ToLower(strings.TrimSpace(args[0]))
-	if harness != "claude" && harness != "agy" {
-		return o, errors.New("unknown hook harness; use claude or agy")
+	if harness != "claude" && harness != "agy" && harness != "codex" {
+		return o, errors.New("unknown hook harness; use claude, agy or codex")
 	}
 	if len(args) < 2 || args[1] == "--help" || args[1] == "-h" {
 		o.Command = "help"
@@ -371,7 +371,7 @@ func parseHook(args []string, o Options) (Options, error) {
 		return o, nil
 	}
 	event := strings.ToLower(strings.TrimSpace(args[1]))
-	valid := (harness == "claude" && (event == "prompt" || event == "stop")) ||
+	valid := ((harness == "claude" || harness == "codex") && (event == "prompt" || event == "stop")) ||
 		(harness == "agy" && (event == "pre-invocation" || event == "stop"))
 	if !valid {
 		return o, errors.New("unknown hook event; see feishu-bot hook --help")

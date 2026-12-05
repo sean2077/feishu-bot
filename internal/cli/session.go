@@ -127,7 +127,7 @@ func runSessionWith(ctx context.Context, c core.Config, o Options, out io.Writer
 	defer func() { result = errors.Join(result, st.Close()) }()
 	var s core.Session
 	var cc sql.NullString
-	if err = st.DB.QueryRowContext(ctx, "SELECT id,room,cc,state,created FROM sessions WHERE id=?", o.SessionID).Scan(&s.ID, &s.RoomKey, &cc, &s.State, &s.CreatedAt); err != nil {
+	if err = st.DB.QueryRowContext(ctx, "SELECT id,room,cc,state,created,harness FROM sessions WHERE id=?", o.SessionID).Scan(&s.ID, &s.RoomKey, &cc, &s.State, &s.CreatedAt, &s.Harness); err != nil {
 		return errors.New("full gateway session ID was not found")
 	}
 	s.CCID = cc.String
@@ -142,6 +142,14 @@ func runSessionWith(ctx context.Context, c core.Config, o Options, out io.Writer
 		record, found, e := st.AdoptedTopicByRoom(s.RoomKey)
 		if e != nil || !found || record.Root != r.Thread || record.State != store.AdoptedOpen {
 			return errors.New("adopted topic session is no longer open or recorded")
+		}
+		if record.Session == s.ID && record.EffectiveHarness() != "claude" && !record.OfflineTakeover {
+			return errors.New("first confirm local handoff with the gateway: re-register the agy profile or explicitly release the Codex thread with attach --holder-pid 0")
+		}
+		if record.Session == s.ID && record.EffectiveHarness() != "claude" {
+			if entry, _, live := native.FindLivePaneEntry("", record.EffectiveHarness(), s.CCID, 0, 0); live {
+				return fmt.Errorf("native session is still held by terminal PID %d", entry.PID)
+			}
 		}
 		if record.HolderPID > 0 && adoptedSessionHeld(record) {
 			return fmt.Errorf("adopted session is still held by local terminal PID %d; exit it or /stop the topic before local handoff", record.HolderPID)
@@ -183,6 +191,9 @@ func runSessionWith(ctx context.Context, c core.Config, o Options, out io.Writer
 	p, ok := c.Project(r.ProjectID)
 	if !ok {
 		return errors.New("configured project was not found")
+	}
+	if !p.AllowsHarness(s.Harness) {
+		return errors.New("this project no longer enables the session harness")
 	}
 	w, err := workspace.PrepareContext(ctx, c, r, s, p)
 	if err != nil {

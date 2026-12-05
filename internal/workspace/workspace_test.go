@@ -90,15 +90,21 @@ func TestSeedExcludesCredentialsHooksAndLinks(t *testing.T) {
 	os.WriteFile(filepath.Join(source, ".env.local"), []byte("secret"), 0600)
 	os.MkdirAll(filepath.Join(source, ".git", "hooks"), 0700)
 	os.WriteFile(filepath.Join(source, ".git", "hooks", "post-checkout"), []byte("do not execute"), 0600)
-	os.MkdirAll(filepath.Join(source, ".claude"), 0700)
-	os.WriteFile(filepath.Join(source, ".claude", "settings.json"), []byte("untrusted"), 0600)
+	for _, profile := range []string{".claude", ".codex", ".gemini"} {
+		if err := os.MkdirAll(filepath.Join(source, profile), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(source, profile, "settings.json"), []byte("untrusted"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if e := seedTree(source, target, &seedLimit{}); e != nil {
 		t.Fatal(e)
 	}
 	if _, e := os.Stat(filepath.Join(target, "README.md")); e != nil {
 		t.Fatal(e)
 	}
-	for _, name := range []string{".env.local", ".git", ".claude"} {
+	for _, name := range []string{".env.local", ".git", ".claude", ".codex", ".gemini"} {
 		if _, e := os.Stat(filepath.Join(target, name)); !os.IsNotExist(e) {
 			t.Fatal("copied forbidden seed entry", name)
 		}

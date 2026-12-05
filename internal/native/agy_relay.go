@@ -11,19 +11,34 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sean2077/feishu-bot/internal/core"
 	"github.com/sean2077/feishu-bot/internal/process"
 )
 
 const agySendTimeout = 10 * time.Second
 
-// SendAgy submits one message to a live local Antigravity (agy) conversation
+// NewAgySender binds the local agentapi relay to the service configuration.
+// The child receives only its registered transport credentials and the common
+// native environment, never the gateway's Feishu and model secrets.
+func NewAgySender(c core.Config) func(context.Context, string, string, string, string, string) (InboxOutcome, error) {
+	return func(ctx context.Context, bin, address, token, id, text string) (InboxOutcome, error) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return InboxNotSent, err
+		}
+		env := HarnessEnvironment(c, core.Workspace{Home: home, NativeConfig: "inherit"}, core.Project{}, "agy")
+		return sendAgy(ctx, env, bin, address, token, id, text)
+	}
+}
+
+// sendAgy submits one message to a live local Antigravity conversation
 // via `agy agentapi send-message -- <conversationID> <text>`.
 //
 // Pre-launch validation or binary resolution failures return InboxNotSent;
 // exit status 0 returns InboxSubmitted; post-launch errors or timeouts return
 // InboxUncertain so callers never auto-retry a potentially delivered message.
 // The CSRF token is never included in returned errors.
-func SendAgy(ctx context.Context, agyBin, lsAddress, csrfToken, conversationID, text string) (InboxOutcome, error) {
+func sendAgy(ctx context.Context, env []string, agyBin, lsAddress, csrfToken, conversationID, text string) (InboxOutcome, error) {
 	lsAddress = strings.TrimSpace(lsAddress)
 	csrfToken = strings.TrimSpace(csrfToken)
 	conversationID = strings.TrimSpace(conversationID)
@@ -52,7 +67,7 @@ func SendAgy(ctx context.Context, agyBin, lsAddress, csrfToken, conversationID, 
 	sendCtx, cancel := context.WithTimeout(ctx, agySendTimeout)
 	defer cancel()
 	cmd := exec.Command(resolved, "agentapi", "send-message", "--", conversationID, text)
-	cmd.Env = agyRelayEnv(os.Environ(), lsAddress, csrfToken)
+	cmd.Env = agyRelayEnv(env, lsAddress, csrfToken)
 	cmd.Stdin = nil
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard

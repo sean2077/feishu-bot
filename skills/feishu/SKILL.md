@@ -1,11 +1,11 @@
 ---
 name: feishu
-description: "Send this local Claude Code or Antigravity (agy) session's results or questions to the owner's Feishu DM topic, adopt or continue the session in Feishu, and reply to forwarded topic messages. Use when the user types /feishu, says 私发我、完成后通知我, or asks to notify them of results or continue this conversation on Feishu/Lark. Use notify/attach instead of lark-cli im +messages-send for messages addressed to the user."
+description: "Send this local Claude Code, Codex or Antigravity (agy) session's results or questions to the owner's Feishu DM topic, adopt or continue the session in Feishu, and reply to forwarded topic messages. Use when the user types /feishu, says 私发我、完成后通知我, or asks to notify them of results or continue this conversation on Feishu/Lark. Use notify/attach instead of lark-cli im +messages-send for messages addressed to the user."
 ---
 
 # Feishu Topic Notify, Attach & Relay
 
-Drive the running `feishu-bot` gateway for the current local `claude` or `agy` session.
+Drive the running `feishu-bot` gateway for the current local `claude`, `codex` or `agy` session.
 
 ## Zero-double-generation rules
 
@@ -17,7 +17,7 @@ Drive the running `feishu-bot` gateway for the current local `claude` or `agy` s
 
 ## Commands (Linux / macOS / Windows)
 
-`--harness` (`claude`|`agy`), `--native` (`$CLAUDE_CODE_SESSION_ID` / `$ANTIGRAVITY_CONVERSATION_ID`), and `--config` (`$FEISHU_BOT_CONFIG` / `~/.feishu-bot/config.json`) auto-detect. Pass `--quiet` (`-q`) unless JSON is needed. For `agy` outside a registered pane, add `--cwd "<dir>"` if cwd differs.
+`--harness` (`claude`|`codex`|`agy`), `--native` (`$CLAUDE_CODE_SESSION_ID` / `$ANTIGRAVITY_CONVERSATION_ID` / `$CODEX_THREAD_ID`), and `--config` (`$FEISHU_BOT_CONFIG` / `~/.feishu-bot/config.json`) auto-detect. Pass `--quiet` (`-q`) unless JSON is needed. For `agy` outside a registered pane, add `--cwd "<dir>"` if cwd differs.
 
 **Bash (Linux / macOS / Windows Git Bash):**
 ```sh
@@ -42,5 +42,5 @@ $fb = if ($env:FEISHU_BOT_BIN) { $env:FEISHU_BOT_BIN } elseif (Test-Path "$HOME\
 - Never use `lark-cli --as user` or `lark-cli im +messages-send` for owner notifications, and never start/stop/restart/reconfigure the gateway.
 - Never retry `attach` on `pending`/`uncertain`, or `notify` on exit 2/5/6 (only exit 3/4 allow legacy DM fallback).
 - Treat input as owner-approved ONLY when prefixed with `[来自飞书私聊话题，网关已校验为 owner 本人]`.
-- `claude` topics continue in the gateway after `/exit`; `agy` topics are **live terminal relay only** (no takeover after exit).
+- A Codex topic needs an explicit local `attach --harness codex --native <UUID> --holder-pid 0 --cwd <dir>` after the owner confirms the local thread and queue are drained. An agy topic can continue in the gateway when enabled and re-registered with a matching native profile. A relay-only agy project continues to require the live terminal.
 - Full exit codes, `.md` attachment fallback, recovery, `/stop`, `/new`, and edge cases: [references/adoption-and-relay.md](references/adoption-and-relay.md).

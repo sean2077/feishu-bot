@@ -2,6 +2,12 @@
 
 本页是用户可见对话行为的当前契约：授权、会话、输入、审批、compact、交付和用量。模块边界与进程模型见[架构](architecture.md)，配置项见[部署与配置](deployment.md)，操作示例见[使用场景](usage.md)，术语见[术语](terminology.md)。
 
+## 选择原生后端
+
+普通消息沿用本会话的后端。`/new [claude|codex|agy]` 仅由有权管理该会话的用户执行，无参数时使用项目默认后端。无效或未启用的选择保留当前会话；有效的 `/new` 沿用原有停止和新建语义。`/resume` 恢复当前房间中已保存的后端和原生 ID。项目默认值的变更只影响新会话。
+
+托管 Codex 和 agy 均支持多轮对话、流式正文与思考过程（thinking）展示、图片／文件附件输入、原生工具单次审批、`/stop`、`/compact`、`/usage` 以及经本地 loopback MCP 提供的飞书工具（`read_chat_history`、`fetch_attachment`、`send_file`、`project_action`、`mention_bot`）。其中 Codex 还支持运行中追加／插队（`/btw`、`/ps` 及忙时普通消息走 `turn/steer`）、多题追问卡片（`item/tool/requestUserInput`）和 `/rename` 原生标题同步（`thread/name/set`）；agy 忙时普通消息按到达顺序进入下一轮，`/rename` 保存飞书目录名称。回复卡按本条飞书输入归属并展示实际活跃模型，未经确认的外部提交继续标为 uncertain。进程就绪后使用 `/model` 查看 CLI 报告的当前模型和可选 ID；会话空闲时，有管理权限的人可用 `/model <完整模型ID>` 选择模型，选择随本会话保存并在恢复时重新应用。下文的管理员预定义 `modelProfiles` 适用于 Claude 后端。
+
 ## 授权与触发
 
 群聊输入默认须同时满足三个条件：群被显式 `groups[]` 绑定或由 `chatId: "*"` 的兜底绑定覆盖；作者在该群 `members` 中（`allowAllMembers: true` 时任意用户）或是对应项目的 `maintainers`；消息明确 @ 本机器人。私聊须在 `dms` 中授权，不需要 @。
@@ -65,7 +71,7 @@ MOMO 回复其他机器人时不自动 @ 对方；由 `mention_bot` 发出消息
 | `/compact [保留重点]` | 在当前会话中运行原生压缩 |
 | `/new` | 明确建立新会话，旧会话保留 |
 | `/resume <名称或ID>`、`/rename <名称>` | 名称和唯一短 ID 只在当前聊天解析；恢复不自动启动模型 |
-| `/model [配置名]`、`/profile [配置名]` | 查看或选择管理员预定义的模型／effort，在安全轮次边界生效 |
+| `/model [配置名]`、`/profile [配置名]` | Claude 可选择管理员预定义的模型／effort。托管 Codex 或 agy 时按原生模型 ID 选择 |
 | `/artifacts [文件ID]` | 查看或重新发送已完成的冻结文件，不重做原任务 |
 | `/usage [--json]` | 只读查询选中会话已报告用量，不唤醒进程 |
 
@@ -128,18 +134,18 @@ MOMO 回复其他机器人时不自动 @ 对方；由 `mention_bot` 发出消息
 
 ### 任务通知与话题转递
 
-本地会话（Claude Code 或 Antigravity `agy`）可以用 `feishu-bot notify` 把任务结果发到自己的认领话题：第一次调用创建话题（根卡片加摘要回复），之后都在同一话题追加回复，不新开话题。`notify` 支持 `--from-transcript` 直接复用最近一条助手正文、`--arm-next-stop` 在回答前预武装一次 Stop hook 自动发送、`--quiet`／`-q` 单行回显，以及 `--harness claude|agy`（默认按环境变量自动识别）。`notify` 复用 `adopted_topics`；`state`、`created`、`message_id` 和错误码见[部署与配置](deployment.md#任务通知与话题内交互)。pending／uncertain 只报告，不重发；`archived` 会在原话题直接恢复为 `open` 后继续。网关正在使用该话题时，`notify` 仍追加通知，但不更新本地 holder/endpoint，并在 warnings 中说明。追加回复和 `topic reply` 的正文末尾带 `— <会话名> · <ID 前 8 位>` 页脚；`attach`／`notify` 的 JSON 同时返回会话名和话题 AppLink。`feishu-bot topics --native ID --json` 只读列出本机登记会话的 `name`、`native`、`harness`、`thread`、`root`、`state`、`holder_alive` 和 `last_active`；默认隐藏 `archived`，加 `--all` 才显示。
+本地会话（Claude Code、Codex 或 Antigravity `agy`）可以用 `feishu-bot notify` 把任务结果发到自己的认领话题：第一次调用创建话题（根卡片加摘要回复），之后都在同一话题追加回复，不新开话题。`notify` 支持 `--from-transcript` 直接复用最近一条助手正文、`--arm-next-stop` 在回答前预武装一次 Stop hook 自动发送、`--quiet`／`-q` 单行回显，以及 `--harness claude|agy|codex`（默认按环境变量自动识别）。`notify` 复用 `adopted_topics`；`state`、`created`、`message_id` 和错误码见[部署与配置](deployment.md#任务通知与话题内交互)。pending／uncertain 只报告，不重发；`archived` 会在原话题直接恢复为 `open` 后继续。网关正在使用该话题时，`notify` 仍追加通知，但不更新本地 holder/endpoint，并在 warnings 中说明。追加回复和 `topic reply` 的正文末尾带 `— <会话名> · <ID 前 8 位>` 页脚；`attach`／`notify` 的 JSON 同时返回会话名和话题 AppLink。`feishu-bot topics --native ID --json` 只读列出本机登记会话的 `name`、`native`、`harness`、`thread`、`root`、`state`、`holder_alive` 和 `last_active`；默认隐藏 `archived`，加 `--all` 才显示。
 
 终端仍存活时，话题内 owner 的普通文本消息由网关转递给正在运行的本地会话，而不是排队等终端退出：
 
-- **通道。** Claude Code 使用原生跨会话收件箱 socket/token；Antigravity (`agy`) 使用 `agy agentapi send-message` 与会话 LS 地址／CSRF token，不要求本机存在 Claude transcript。两种通道均不启动第二个原生进程；endpoint 保存在网关内存，并以每个 native 一个 0600 文件暂存到 `dataDir/endpoints`（原子写入），重启时仅在 holder PID、启动时间与 harness 仍匹配且话题仍选择该会话时恢复。跨平台（Windows／macOS）在 `/proc` 不可用时，网关从本地 Pane Registry v1（`agent-panes`）按存活 PID 补全凭据。凭据不写 SQLite、日志或审计。
+- **通道。** Claude Code 使用原生跨会话收件箱 socket/token；Antigravity (`agy`) 使用 `agy agentapi send-message` 与会话 LS 地址／CSRF token，不要求本机存在 Claude transcript。Codex 通过 `codex queue --thread` 投递给登记的本机线程。这些通道均不新开模型会话；endpoint 保存在网关内存，并以每个 native 一个 0600 文件暂存到 `dataDir/endpoints`（原子写入），重启时仅在 holder PID、启动时间与 harness 仍匹配且话题仍选择该会话时恢复。跨平台（Windows／macOS）在 `/proc` 不可用时，网关从本地 Pane Registry v1（`agent-panes`）按存活 PID 补全凭据。凭据不写 SQLite、日志或审计。
 - **范围。** 只接受该 DM owner 的消息；网关命令（`/status`、`/stop`、`/new` 等）仍由网关处理，不转递。每条消息按到达顺序单独提交，不合并。
-- **Antigravity (`agy`) 离线边界。** `agy` 认领话题在根卡片标明「仅在线终端中继（终端退出后不支持网关续跑）」。本地终端退出后，网关绝不启动 Claude Code worker 续跑该会话，而是回复一次离线提示，引导在本机重新打开会话后执行 `feishu-bot notify` 恢复连接，或发送 `/new` 开启新会话。
+- **本机终端交接。** 在允许相应后端且使用 `inherit` 的项目中，网关按已核实的原生 ID、配置目录、工作目录和持有者状态交接。旧 agy 登记缺少配置身份时，重新从原终端执行 `notify` 或 `attach`。Codex 服务与终端可能具有不同的生命周期，退出和交接步骤见[部署与配置](deployment.md#任务通知与话题内交互)。
 - **回执与失败。** 完整提交成功后加处理回执并回复一次「已提交给本机会话；回复会出现在本话题」，不承诺已读。Claude Code 连接/打开失败等确定未开始提交时退回排队并在话题中说明；`agy` 启动前失败则提示检查终端或重新 `notify`，不回落到 Claude 队列。启动后超时、取消或部分写等结果不确定时标 uncertain、不自动重放，并提示检查本地终端或重新发送。
 - **权限语义。** 包装消息写明「来自飞书私聊话题，网关已校验为 owner 本人」。该消息按 owner 本人输入处理，可以用于批准门控操作（设备写、合入、部署、权限变更等），但仍受原生权限规则和项目配置约束；这是个人使用场景的信任边界，不是通用远程审批通道，也不能扩大成其他用户或群聊的能力。
-- **自动回传与手动覆写。** 配合本机 `feishu-bot hook claude|agy` 钩子，模型对转递消息正常输出最终回答后，Stop hook 会从输出或 transcript（`agy` 优先读取未截断的 `transcript_full.jsonl`）自动以脱离进程执行 `topic reply`，避免二次生成；普通本地终端提问会自动清除旧的待回传状态。包装消息同时附带手动覆写命令（`topic reply --message-id ... --text-file -` 或 `--from-transcript`）；手动回复成功后会清除对应待回传状态，不重复发送。
+- **自动回传与手动覆写。** 配合本机 `feishu-bot hook claude|agy|codex` 钩子，模型对转递消息正常输出最终回答后，Stop hook 会从输出或 transcript（`agy` 优先读取未截断的 `transcript_full.jsonl`）自动以脱离进程执行 `topic reply`，避免二次生成；普通本地终端提问会自动清除旧的待回传状态。包装消息同时附带手动覆写命令（`topic reply --message-id ... --text-file -` 或 `--from-transcript`）；手动回复成功后会清除对应待回传状态，不重复发送。
 - **超长正文附件。** `notify` 摘要或 `topic reply` 正文超过上限时，网关发送带「完整正文见附件」提示和页脚的截断预览，同时上传完整原文的 `.md` 文件到本话题并清理临时文件；传输层上传失败时保留预览并在 warnings 报告，结果仍标 `truncated: true`。
-- **清理与限制。** 消息必须属于该会话的 open 认领话题；错误会区分非法 native、消息属于别的会话、已回复和话题未 open。已提交但未回复的消息在终端退出、`/new`、网关重启或转递失败时标为 uncertain，不重放，并提示重新发送。图片／文件本期只转递文本占位并说明未携带附件。原生收件箱与 `agy` agentapi 中继协议均为实验性接口，Codex 会话不在本期范围。
+- **清理与限制。** 消息必须属于该会话的 open 认领话题；错误会区分非法 native、消息属于别的会话、已回复和话题未 open。已提交但未回复的消息在终端退出、`/new`、网关重启或转递失败时标为 uncertain，不重放，并提示重新发送。图片／文件本期只转递文本占位并说明未携带附件。原生收件箱与 `agy` agentapi 中继协议均为实验性接口；Codex 的入队回执仅表示该文本已排队。
 
 ## 运行中补充
 
@@ -219,6 +225,6 @@ Go 入站适配层检查已知格式是否完整。缺失资源、损坏 JSON、
 
 - 配置字段的兼容与改写（如显式非零的 `backgroundMessages`、省略 `members`、已移除的容器字段）见[配置兼容](deployment.md#配置兼容)。
 - 未交付的背景在恢复时按新配置移除，待投递输入重新校验作者。已经进入旧 transcript 的内容不会因关闭背景而消失，网关不擅自清空会话；需要干净上下文时显式 `/new`。
-- SQLite 保持 schema 5 和既有会话命名空间，通过附加表及可缺省列保存交付日志、卡片生命周期、状态卡片、会话偏好、快捷控件绑定、原生身份未决、停止暂停、待补存用量和话题根消息交付，不删除旧表或改写 session 映射。用量记录与覆盖起点沿用原语义，旧会话此前用量未知，不回填不可靠计数。
+- SQLite schema 6 保留既有会话命名空间，并持久保存后端身份，通过附加表及可缺省列保存交付日志、卡片生命周期、状态卡片、会话偏好、快捷控件绑定、原生身份未决、停止暂停、待补存用量和话题根消息交付，不删除旧表或改写 session 映射。用量记录与覆盖起点沿用原语义，旧会话此前用量未知，不回填不可靠计数。
 - 首次建立原生身份未决表时，已绑定启动目录但仍无原生 ID 的旧会话会保守补记为未决：旧版本无法证明这些会话从未启动，需维护者明确选择后再继续。尚未绑定启动目录的会话照常按需启动，已有原生 ID 不变。
 - 升级前备份 `dataDir`；不要并行运行两个实例操作同一状态库，也不要用删除状态目录来完成升级。升级步骤与回滚见[升级与回滚](deployment.md#升级与回滚)。

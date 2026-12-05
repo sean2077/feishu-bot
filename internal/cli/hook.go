@@ -26,6 +26,7 @@ Usage:
   feishu-bot hook claude stop [--config PATH]
   feishu-bot hook agy pre-invocation [--config PATH]
   feishu-bot hook agy stop [--config PATH]
+  feishu-bot hook codex prompt|stop [--config PATH]
 
 Hooks are fail-open (exit 0 cleanly when config is missing, the gateway is not
 running, or no pending state exists). For agy hooks, "{}" is always written to
@@ -187,13 +188,13 @@ func clearPendingReplyIfMatches(dataDir, nativeID, messageID string) {
 	if strings.TrimSpace(dataDir) == "" || !core.ValidThreadRoot(nativeID) {
 		return
 	}
-	path := pendingReplyPath(dataDir, nativeID)
-	var pending relayPendingReply
-	if !readPendingFile(path, &pending) {
-		return
-	}
-	if pending.MessageID == "" || pending.MessageID == messageID {
-		_ = os.Remove(path)
+	paths, _ := filepath.Glob(pendingReplyPath(dataDir, nativeID+".codex.*"))
+	paths = append(paths, pendingReplyPath(dataDir, nativeID))
+	for _, path := range paths {
+		var pending relayPendingReply
+		if readPendingFile(path, &pending) && (pending.MessageID == "" || pending.MessageID == messageID) {
+			_ = os.Remove(path)
+		}
 	}
 }
 
@@ -248,7 +249,7 @@ func cleanupStalePendingFiles(dataDir string) {
 			continue
 		}
 		name := entry.Name()
-		if !strings.HasPrefix(name, ".payload-") && !strings.HasPrefix(name, ".pending-") && !strings.Contains(name, ".claimed-") {
+		if !(strings.Contains(name, ".codex.") && strings.HasSuffix(name, ".reply.json")) && !strings.HasPrefix(name, ".payload-") && !strings.HasPrefix(name, ".pending-") && !strings.Contains(name, ".claimed-") {
 			continue
 		}
 		path := filepath.Join(relayPendingDir(dataDir), name)
@@ -388,7 +389,7 @@ func shouldHandleAgyStop(in agyStopInput) bool {
 func runHook(_ context.Context, o Options, stdin io.Reader, stdout io.Writer) error {
 	// Antigravity hooks require a valid JSON response on stdout even when
 	// exiting early or failing open.
-	if o.HookHarness == "agy" {
+	if o.HookHarness == "agy" || o.HookHarness == "codex" {
 		_, _ = io.WriteString(stdout, "{}\n")
 	}
 	dataDir, ok := resolveHookDataDir(o.ConfigPath)
@@ -400,6 +401,8 @@ func runHook(_ context.Context, o Options, stdin io.Reader, stdout io.Writer) er
 		return nil
 	}
 	switch o.HookHarness + ":" + o.HookEvent {
+	case "codex:prompt", "codex:stop":
+		handleCodexHook(dataDir, o.ConfigPath, o.HookEvent, raw)
 	case "claude:prompt":
 		handleClaudePromptHook(dataDir, o.ConfigPath, raw)
 	case "agy:pre-invocation":
@@ -410,6 +413,43 @@ func runHook(_ context.Context, o Options, stdin io.Reader, stdout io.Writer) er
 		handleAgyStopHook(dataDir, o.ConfigPath, raw)
 	}
 	return nil
+}
+
+// Bind a Codex reply to the exact turn when turn_id is supplied. A Stop for a
+// neighbouring local turn or a subagent sharing the parent session ID must not
+// consume its response. notify --arm-next-stop still dispatches when turn_id is
+// absent, and empty last_assistant_message falls back to the local rollout.
+func handleCodexHook(dataDir, configPath, event string, raw []byte) {
+	var in struct {
+		claudeStopInput
+		TurnID    string `json:"turn_id"`
+		HookEvent string `json:"hook_event_name"`
+		Prompt    string `json:"prompt"`
+	}
+	if json.Unmarshal(raw, &in) != nil || !core.ValidThreadRoot(in.SessionID) {
+		return
+	}
+	if event == "prompt" && in.HookEvent == "UserPromptSubmit" {
+		if !core.ValidThreadRoot(in.TurnID) {
+			return
+		}
+		path := pendingReplyPath(dataDir, in.SessionID+".codex."+in.TurnID)
+		if id, ok := parseRelayForwardPrompt(in.Prompt); ok {
+			_ = writePendingJSON(dataDir, path, relayPendingReply{MessageID: id, Native: in.SessionID, Harness: "codex", ConfigPath: configPath, ArmedAt: time.Now().UnixMilli()})
+		}
+	} else if event == "stop" && in.HookEvent == "Stop" && !in.StopHookActive {
+		replyPath := ""
+		if core.ValidThreadRoot(in.TurnID) {
+			replyPath = pendingReplyPath(dataDir, in.SessionID+".codex."+in.TurnID)
+		}
+		text := strings.TrimSpace(in.LastAssistantMessage)
+		if text == "" {
+			if fallback, err := readTranscriptText("codex", "", in.SessionID, in.TranscriptPath); err == nil {
+				text = strings.TrimSpace(fallback)
+			}
+		}
+		dispatchHookFiles(dataDir, configPath, "codex", in.SessionID, text, in.CWD, in.TranscriptPath, replyPath)
+	}
 }
 
 func handleClaudePromptHook(dataDir, configPath string, raw []byte) {
@@ -552,6 +592,10 @@ func handleAgyStopHook(dataDir, configPath string, raw []byte) {
 }
 
 func dispatchStopPending(dataDir, fallbackConfig, harness, nativeID, text, hookCWD, hookTranscript string) {
+	dispatchHookFiles(dataDir, fallbackConfig, harness, nativeID, text, hookCWD, hookTranscript, pendingReplyPath(dataDir, nativeID))
+}
+
+func dispatchHookFiles(dataDir, fallbackConfig, harness, nativeID, text, hookCWD, hookTranscript, replyPath string) {
 	if text == "" {
 		return
 	}
@@ -559,11 +603,9 @@ func dispatchStopPending(dataDir, fallbackConfig, harness, nativeID, text, hookC
 		return
 	}
 	cleanupStalePendingFiles(dataDir)
-
-	replyPath := pendingReplyPath(dataDir, nativeID)
-	if pendingExists(replyPath) {
+	if replyPath != "" && pendingExists(replyPath) {
 		var pending relayPendingReply
-		if claimPendingFile(replyPath, &pending) && !pendingExpired(pending.ArmedAt) && pending.MessageID != "" {
+		if readPendingFile(replyPath, &pending) && pending.Harness == harness && claimPendingFile(replyPath, &pending) && pending.Harness == harness && !pendingExpired(pending.ArmedAt) && pending.MessageID != "" {
 			payloadPath, err := writeDetachedPayload(dataDir, text)
 			if err == nil {
 				cfg := strings.TrimSpace(pending.ConfigPath)
@@ -596,7 +638,7 @@ func dispatchStopPending(dataDir, fallbackConfig, harness, nativeID, text, hookC
 	notifyPath := pendingNotifyPath(dataDir, nativeID)
 	if pendingExists(notifyPath) {
 		var pending relayPendingNotify
-		if claimPendingFile(notifyPath, &pending) && !pendingExpired(pending.ArmedAt) {
+		if readPendingFile(notifyPath, &pending) && pending.Harness == harness && claimPendingFile(notifyPath, &pending) && pending.Harness == harness && !pendingExpired(pending.ArmedAt) {
 			payloadPath, err := writeDetachedPayload(dataDir, text)
 			if err == nil {
 				cfg := strings.TrimSpace(pending.ConfigPath)
@@ -653,5 +695,5 @@ func dispatchStopPending(dataDir, fallbackConfig, harness, nativeID, text, hookC
 }
 
 func errInvalidHarness() error {
-	return errors.New("--harness must be claude or agy")
+	return errors.New("--harness must be claude, agy or codex")
 }

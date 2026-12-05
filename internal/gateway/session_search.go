@@ -131,7 +131,15 @@ func (g *Gateway) sessionPage(r core.Room, arg string) (sessionListPage, error) 
 	project, _ := g.config.Project(r.ProjectID)
 	p.Profiles = make(map[string]config.ModelSelection, len(items))
 	for _, item := range items {
-		p.Profiles[item.ID] = profileSelection(g.config, project, item.Profile)
+		if core.HarnessCapabilitiesFor(item.Harness).NativeModelCatalog {
+			model := item.HarnessModel
+			if model == "" {
+				model = "原生默认"
+			}
+			p.Profiles[item.ID] = config.ModelSelection{Profile: model, Source: "native"}
+		} else {
+			p.Profiles[item.ID] = profileSelection(g.config, project, item.Profile)
+		}
 	}
 	if more {
 		last := items[len(items)-1]
@@ -149,7 +157,7 @@ func sessionPageText(p sessionListPage, manage bool) string {
 			if selection.Profile == "" {
 				selection = config.ModelSelection{Profile: profileLabel(s.Profile), Source: "session"}
 			}
-			items = append(items, core.Args{"id": s.ID, "shortId": cut(s.ID, 8), "name": s.Name, "nativeTitle": s.NativeTitle, "displayName": s.DisplayName(), "profile": selection.Profile, "profileSource": selection.Source, "state": s.State, "createdAt": s.CreatedAt, "lastInputAt": s.LastInputAt, "current": s.ID == p.Current})
+			items = append(items, core.Args{"id": s.ID, "harness": s.Harness, "shortId": cut(s.ID, 8), "name": s.Name, "nativeTitle": s.NativeTitle, "displayName": s.DisplayName(), "profile": selection.Profile, "profileSource": selection.Source, "state": s.State, "createdAt": s.CreatedAt, "lastInputAt": s.LastInputAt, "current": s.ID == p.Current})
 		}
 		return jsonPretty(core.Args{"total": p.Total, "pageLimit": 20, "query": p.Query, "current": p.Current, "sessions": items, "nextCursor": p.NextCursor})
 	}
@@ -172,7 +180,7 @@ func sessionPageText(p sessionListPage, manage bool) string {
 		if selection.Profile == "" {
 			selection = config.ModelSelection{Profile: profileLabel(s.Profile), Source: "session"}
 		}
-		line := label + " · " + s.DisplayName() + " · " + timeLabel(s.LastInputAt) + " · 模型 " + selection.Profile
+		line := label + " · " + s.Harness + " · " + s.DisplayName() + " · " + timeLabel(s.LastInputAt) + " · 模型 " + selection.Profile
 		if selection.Source == "project" {
 			line += "（项目默认）"
 		}

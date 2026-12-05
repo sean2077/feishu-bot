@@ -151,7 +151,7 @@ func TestUpgradeFencesLegacyLaunchWithoutARecordedIdentityOnce(t *testing.T) {
 		t.Fatalf("upgrade backfill was repeated after a confirmed unsent launch: %v", err)
 	}
 	var version int
-	if err = s.DB.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 5 {
+	if err = s.DB.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 6 {
 		t.Fatalf("compatibility schema changed: %d %v", version, err)
 	}
 }

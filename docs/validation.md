@@ -50,6 +50,27 @@ go build -trimpath -o ./bin/feishu-bot ./cmd/feishu-bot
 - **回调截止与群级额度**：占用实际 SQLite 单连接，确认操作已在等待存储后再取消回调；补充入队、快捷声明、批准、拒绝和提交回答都不得迟到提交，未接受的控件仍可重试。审批持久提交后、回调返回前取消时，原生仍收到已接受的决定。不同话题的消息与卡片补充同时竞争最后一个输入额度，只能有一个成功。回执覆盖确认创建后清除响应丢失／重启、未知创建继续核对，以及 OnIt 明确失败与 Done／取消目标同时到达。
 - **daemon 升级**：在二进制准备、服务注册、元数据发布和启动边界注入失败，核对恢复副本、旧文件／服务状态，以及启动结果未知时保留的新安装。Linux 使用真实 `linuxManager` 与临时目录中的 `systemctl` 替身，检查 manager 命令不带 unit 参数、先按候选定义清除启用状态再恢复旧定义、`enabled`／`disabled` 恢复、特殊状态提前拒绝及恢复失败时保留副本；这不代表操作过真实 systemd。Windows 设置 `FEISHU_BOT_TASK_TEST=1` 后，`TestWindowsTaskRegistration` 用唯一临时任务走生产 COM 查询和 `schtasks` 注册／导出／恢复／删除路径，验证确实缺失、已有任务、取消查询及禁用状态恢复，清理失败即测试失败。未设置变量时该用例明确跳过，Windows 交叉编译不能替代它。
 
+## Codex 与 agy 原生协议回归
+
+`internal/native` 的协议用例覆盖会话身份、流式回答、审批归属和迟到的响应。实际进程用例为每个 CLI 建立临时配置和本机 HTTP 模型服务，从原生目录选择一个模型，发起首轮，再停止进程、按原生 ID 恢复并追问。用例检查发往模拟模型服务的请求，核对所选模型与上一轮历史。
+
+单独验证 Codex：
+
+```sh
+CODEX_NATIVE_PATH="$(command -v codex)" \
+  go test -race -count=1 -v ./internal/native -run '^TestRealManagedHarnessContract$/^codex$'
+```
+
+真实 agy 可能独立于模型请求连接其他服务。代理设置和模拟模型端点只控制部分流量。agy 子用例要求 Linux 网络命名空间中有已启用的回环接口，并且所有非回环接口均未启用。可预先准备本地测试镜像，在其中放入源码、Go 与 C 工具链、Go 依赖缓存及官方 agy，再断网运行。例如，本地镜像名为 `feishu-bot-protocol-test`，源码位于 `/src`，agy 位于 `/opt/test-bin/agy`：
+
+```sh
+docker run --rm --pull=never --network none -w /src \
+  -e GOPROXY=off -e AGY_NATIVE_PATH=/opt/test-bin/agy feishu-bot-protocol-test \
+  go test -race -count=1 -v ./internal/native -run '^TestRealManagedHarnessContract$/^agy$'
+```
+
+也可使用仅启用回环接口的独立 Linux 网络命名空间执行相同的 Go 测试。未指定 CLI 路径会跳过对应子用例；agy 在其他系统、网络接口不可核实或仍有外部接口启用时也会跳过。验收时逐项核对 `PASS` 和 `SKIP`。最终部署还应从真实飞书触发任务，检查流式回复、审批、停止和终端认领后的追问及回传。
+
 ## 平台 CI
 
 工作流定义在 `.github/workflows/`；组合 action [`.github/actions/verify`](../.github/actions/verify/action.yml)：`go test -race -count=1 -timeout 720s ./...`、`go vet ./...`、进程监督器单测，以及安装并核对固定原生 CLI 后的[协议回归](#真实-claude-协议-fixture)。720 秒的整包上限给慢共享 runner 留出余量；此前 360 秒曾在 Windows／macOS x64 上因整包超时误报。PR 由独立工作流 `pr.yml` 跑精简矩阵（Ubuntu 与 Windows 各一个 Go 1.27 job），缩短等待；push `main` 的 `ci.yml` 保留完整矩阵（Ubuntu／Windows 的 Go 1.25／1.27、Linux arm64、macOS arm64／x64），部署前仍要求 main 的完整矩阵全绿。

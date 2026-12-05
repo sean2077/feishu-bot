@@ -1,16 +1,16 @@
 # feishu-bot
 
-在飞书群聊和私聊中使用 Claude Code。可用于个人助手、资料整理、协作开发，以及经授权的外部系统操作。Linux、macOS 和 Windows 原生运行同一个服务。
+在飞书群聊和私聊中使用 Claude Code、Codex 或 Antigravity CLI（agy）。可用于个人助手、资料整理、协作开发，以及经授权的外部系统操作。Linux、macOS 和 Windows 原生运行同一个服务。
 
-一个 Go 常驻服务（网关）接收飞书消息，通过双向 `stream-json` 协议直接启动并复用 Claude Code 原生进程。任务理解、子代理、上下文压缩和后台工作由 Claude Code 完成；网关负责聊天路由、授权、消息交付、权限交互和运行状态。运行时不依赖 Node.js 或 TypeScript Agent SDK。
+一个 Go 常驻服务（网关）接收飞书消息，根据会话直接启动并复用对应的原生 CLI。Claude Code 使用双向 `stream-json`，Codex 使用 `codex app-server`，agy 使用 `agy acp`。任务与工具执行由所选 CLI 完成；网关负责聊天路由、授权、消息交付、权限交互和运行状态。运行时不依赖 Node.js 或 TypeScript Agent SDK。
 
 ## 快速开始
 
 ### 1. 准备环境
 
-- Git 与原生 Claude Code；Windows 使用 Git for Windows。协议回归固定使用 Claude Code 2.1.321，其他版本须另行验收。
+- Git 和项目启用的原生 CLI；Windows 使用 Git for Windows。协议回归固定使用 Claude Code 2.1.321，其他版本须另行验收。
 - 一个开启机器人、长连接和卡片回调的飞书自建应用，权限清单见[飞书应用与授权](docs/deployment.md#飞书应用与授权)。
-- 一个兼容 Anthropic Messages 的模型入口。项目不绑定特定供应商，也不提供协议转换层；兼容接口不等于所有模型能力均已验证。
+- 使用 Claude Code 的项目需要一个兼容 Anthropic Messages 的模型入口。项目不绑定特定供应商，也不提供协议转换层；兼容接口不等于所有模型能力均已验证。
 
 ### 2. 获取程序
 
@@ -30,6 +30,8 @@
 `init` 写入模板，不会覆盖已有文件。填写飞书应用、允许接入的群、群内获准使用者、私聊用户、项目维护者及模型入口；只使用私聊时可将 `groups` 设为 `[]`，无需建立群组或绑定代码仓库。凭据只放在运行主机的环境变量中，变量名、`dataDir` 等字段说明见[部署与配置](docs/deployment.md#配置文件与凭据)。
 
 ### 4. 检查并前台运行
+
+以下示例使用默认 Claude 配置。纯 Codex 或 agy 部署只需飞书应用凭据和对应 CLI 的登录配置，见[项目后端](docs/deployment.md#项目后端)。
 
 Linux／macOS：
 
@@ -69,7 +71,7 @@ Linux／Windows 使用内置服务命令，不需要编写 `.ps1`、`.vbs`、`.c
 
 **非 @ 群消息默认不缓存、不预注入（`limits.backgroundMessages = 0`）**。Agent 需要前文时调用 `read_chat_history` 按需读取当前聊天的一页历史，同样检查聊天和作者；应用缺少消息读取权限时返回明确的工具错误。
 
-默认一群一条当前会话，每个私聊独立；群配置 `sessionScope: "thread"` 后，每个飞书话题使用独立会话。空闲回收、服务重启和 `/stop` 都保留原 session ID，下次消息续接原生历史；只有 `/new`（或话题范围群中新的顶层触发）开启新会话，恢复失败不会静默清空上下文。忙时普通输入直接交给当前原生输入流；网关不另加任务分类模型，也不做自动压缩。完整规则见[对话行为](docs/conversation-contract.md)。
+默认一群一条当前会话，每个私聊独立；群配置 `sessionScope: "thread"` 后，每个飞书话题使用独立会话。空闲回收、服务重启和 `/stop` 都保留原 session ID，下次消息续接原生历史；只有 `/new`（或话题范围群中新的顶层触发）开启新会话，恢复失败不会静默清空上下文。Claude 后端可在运行中接收补充。Codex 和 agy 会保存忙时收到的普通消息，依次在下一轮提交。完整规则见[对话行为](docs/conversation-contract.md)。
 
 | 命令 | 作用 |
 |---|---|
@@ -77,10 +79,10 @@ Linux／Windows 使用内置服务命令，不需要编写 `.ps1`、`.vbs`、`.c
 | `/status` | 查看当前会话、后台工作、输入与审批状态 |
 | `/btw <正文>`、`/ps <正文>` | 向正在执行的前台任务补充信息；两者同义，不是旁路问答，[补充语义](docs/supplements.md) |
 | `/sessions [关键词]`、`/resume <名称或ID>`、`/rename <名称>` | 搜索、命名和恢复本聊天的会话；支持唯一短 ID |
-| `/model [配置名]`、`/profile [配置名]` | 查看或选择管理员定义的模型与 effort 配置，在安全轮次边界生效 |
+| `/model`、`/model <配置名或模型ID>` | Claude 使用管理员的模型与 effort 配置。Codex 和 agy 列出当前 CLI 提供的模型，空闲时可按完整 ID 选择 |
 | `/artifacts [文件ID]` | 列出或取回本聊天已完成的文件，不启动模型 |
 | `/compact [保留重点]` | 原生压缩；忙时在当前工作轮次结束后执行，不新建会话 |
-| `/new` | 停止当前运行并新建会话，旧历史仍保留 |
+| `/new [claude\|codex\|agy]` | 使用项目默认或指定后端新建会话。用 `/resume` 可恢复旧会话 |
 | `/stop` | 停止运行和待交付输入，保留当前会话供下次继续 |
 | `/answer <请求ID> <回答>` | 回答指定追问；卡片按钮失效时的恢复入口 |
 | `/inputs`、`/cancel-input <ID>` | 查看输入及等待原因；核实尚未提交后取消 |
@@ -118,7 +120,7 @@ Linux／Windows 使用内置服务命令，不需要编写 `.ps1`、`.vbs`、`.c
 
 模型回复跟随请求语言；内置命令和审批提示主要为中文。时区跟随运行环境，可在启动前设置 `TZ`。
 
-开发检查使用 `go test -race ./...` 和 `go vet ./...`；设置 `CLAUDE_NATIVE_PATH` 后才运行真实 Claude Code 进程的协议回归。模拟测试、平台 CI 与真实飞书／模型验收分别记录，见[开发与贡献](CONTRIBUTING.md)和[验证与验收](docs/validation.md)。
+开发检查使用 `go test -race ./...` 和 `go vet ./...`；用 `CLAUDE_NATIVE_PATH`、`CODEX_NATIVE_PATH`、`AGY_NATIVE_PATH` 指定已安装的 CLI，可分别运行对应的真实进程协议回归。模拟测试、平台 CI 与真实飞书／模型验收分别记录，见[开发与贡献](CONTRIBUTING.md)和[验证与验收](docs/validation.md)。
 
 ## 文档
 

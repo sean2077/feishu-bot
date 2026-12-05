@@ -13,7 +13,7 @@ import (
 	"unicode"
 )
 
-var phases = map[string]string{"launch_identity": "工作目录或原生配置与原会话不匹配，已暂停派发", "model_profile": "模型配置不可用，已暂停派发", "not_started": "尚未启动", "suspended": "已暂停运行，保留会话", "starting": "正在启动原生会话", "stopping": "正在停止，等待退出确认", "termination_unconfirmed": "停止未确认，需要维护者检查", "compacting": "正在整理原生上下文", "awaiting_answer": "等待审批或回答", "working": "处理中", "delivery_pending": "有输出尚未完整送达", "queued": "输入已保存，等待运行", "background": "原生后台工作或监控中", "connected_unknown": "已连接，后台状态尚未确认", "idle": "空闲，可继续对话", "awaiting_terminal_exit": "本地终端仍在使用该会话，退出后自动继续", "adoption_pending": "本地会话认领处理中", "adoption_uncertain": "本地会话认领结果未确认"}
+var phases = map[string]string{"harness_disabled": "原会话的后端已禁用，已暂停派发", "launch_identity": "工作目录或原生配置与原会话不匹配，已暂停派发", "model_profile": "模型配置不可用，已暂停派发", "not_started": "尚未启动", "suspended": "已暂停运行，保留会话", "starting": "正在启动原生会话", "stopping": "正在停止，等待退出确认", "termination_unconfirmed": "停止未确认，需要维护者检查", "compacting": "正在整理原生上下文", "awaiting_answer": "等待审批或回答", "working": "处理中", "delivery_pending": "有输出尚未完整送达", "queued": "输入已保存，等待运行", "background": "原生后台工作或监控中", "connected_unknown": "已连接，后台状态尚未确认", "idle": "空闲，可继续对话", "awaiting_terminal_exit": "本地终端仍在使用该会话，退出后自动继续", "adoption_pending": "本地会话认领处理中", "adoption_uncertain": "本地会话认领结果未确认"}
 
 func jsonPretty(v any) string { b, _ := json.MarshalIndent(v, "", "  "); return string(b) }
 func (g *Gateway) statusView(r core.Room) (core.Args, error) {
@@ -138,6 +138,11 @@ func (g *Gateway) statusView(r core.Room) (core.Args, error) {
 	}
 	view := core.Args{"project": r.ProjectID, "state": state, "phase": phase, "background": background, "monitorPinned": pinned, "pendingOrUnconfirmed": total, "inputs": inputs, "approvals": approvals, "pendingOutputs": outputs}
 	project, _ := g.config.Project(r.ProjectID)
+	harness := project.EffectiveDefaultHarness()
+	if saved != nil {
+		harness = saved.Harness
+	}
+	view["harness"] = harness
 	profile, profileSource := "default", "default"
 	if project.ModelProfile != "" {
 		profile, profileSource = project.ModelProfile, "project"
@@ -184,7 +189,7 @@ func (g *Gateway) statusView(r core.Room) (core.Args, error) {
 		selection := profileSelection(g.config, project, p.Profile)
 		view["profile"] = selection.Profile
 		view["profileSource"] = selection.Source
-		if adoption, ok := view["adoption"].(core.Args); ok {
+		if adoption, ok := view["adoption"].(core.Args); ok && harness == "claude" {
 			if model, source := g.roomModelSelection(r, project, saved.ID, p.Profile); model != "" {
 				adoption["model"] = model
 				adoption["modelSource"] = source
@@ -211,6 +216,23 @@ func (g *Gateway) statusView(r core.Room) (core.Args, error) {
 			view["nativeSessionId"] = saved.CCID
 		}
 	}
+	caps := core.HarnessCapabilitiesFor(harness)
+	if caps.NativeModelCatalog {
+		if saved != nil && saved.HarnessModel != "" {
+			view["harnessModel"] = saved.HarnessModel
+		}
+		delete(view, "profile")
+		delete(view, "profileSource")
+		delete(view, "requestedProfile")
+		requestedMode := project.PermissionMode
+		if requestedMode == "" {
+			requestedMode = "default"
+		}
+		view["permissionMode"] = core.Args{"requested": requestedMode, "effective": effectivePermissionMode}
+	}
+	if !caps.NativeTitleSync {
+		delete(view, "titleSync")
+	}
 	return view, nil
 }
 func (g *Gateway) management(cmd, arg string, r core.Room, actor string) (string, bool, error) {
@@ -226,13 +248,13 @@ func (g *Gateway) management(cmd, arg string, r core.Room, actor string) (string
 	}
 	manage := canManage(r, actor)
 	if cmd == "/help" {
-		text := "**日常对话**\n群里请明确 @ 机器人；私聊直接发送。忙时普通消息仍交给原生会话处理。\n/btw 正文、/ps 正文：仅补充当前前台任务，不新建任务，不代替审批回答；接收确认不代表模型已读取。\n\n**查看与回答**\n/status 当前工作、待回答事项及交付情况\n/sessions [关键词] 搜索本聊天历史会话并翻页\n/inputs 每条待处理输入、等待原因和可申请取消范围\n/outputs 尚未完整送达的回复和文件\n/usage 当前选中会话的 SDK 用量，不估造费用或上下文占用\n/answer 请求ID 回答（多题也可使用卡片）\n/feedback 有用 或 /feedback 无用：引用原回答卡投票，群里请明确 @ 我\n\n**会话管理**\n/stop 停止运行，保留上下文；下条消息继续\n/compact [说明] 在轮次边界执行原生压缩\n/new 明确新建会话\n/resume 会话ID 选择本聊天历史\n/cancel-input 输入ID 取消经核实尚未交给原生进程的输入\n/discard-output 输出ID 放弃同轮依赖交付，原生任务继续、不标 Done\n/retry-output 输出ID 明确补发；结果未知时可能重复\n"
+		text := "**日常对话**\n群里请明确 @ 机器人；私聊直接发送。忙时普通消息仍交给原生会话处理。\nClaude 和 Codex 会话可用 /btw 正文 或 /ps 正文向当前任务补充输入；agy 的普通消息在当前轮结束后按顺序处理。\n\n**查看与回答**\n/status 当前工作、待回答事项及交付情况\n/sessions [关键词] 搜索本聊天历史会话并翻页\n/inputs 每条待处理输入、等待原因和可申请取消范围\n/outputs 尚未完整送达的回复和文件\n/usage 查看当前会话已报告的 token 用量，不估造费用或账单\n/answer 请求ID 回答（多题也可使用卡片）\n/feedback 有用 或 /feedback 无用：引用原回答卡投票，群里请明确 @ 我\n\n**会话管理**\n/stop 停止运行，保留上下文；下条消息继续\n/compact [说明] 在轮次边界执行原生上下文压缩\n/new [claude|codex|agy] 使用项目允许的后端新建会话\n/resume 会话ID 选择本聊天历史\n/cancel-input 输入ID 取消经核实尚未交给原生进程的输入\n/discard-output 输出ID 放弃同轮依赖交付，原生任务继续、不标 Done\n/retry-output 输出ID 明确补发；结果未知时可能重复\n"
 		if manage {
 			text += "你可以管理本聊天会话。工具审批仍限项目维护者。"
 		} else {
 			text += "新建、恢复、停止、压缩和补发限项目维护者；私聊本人可管理自己的会话。"
 		}
-		text += "\n/model [配置名] 查看或选择管理员定义的模型 / effort 配置（/profile 同义）\n/rename 名称 命名当前会话；/rename - 清除\n/resume 名称或唯一短ID 恢复本聊天的会话\n/artifacts [文件ID] 查看或重新取得已完成的文件，不启动模型\n"
+		text += "\n/model 查看可选项；/model <配置名或模型ID> 选择 Claude 配置或 Codex、agy 当前会话提供的模型（/profile 同义）\n/rename 名称 命名当前会话；/rename - 清除\n/resume 名称或唯一短ID 恢复本聊天的会话\n/artifacts [文件ID] 查看或重新取得已完成的文件，不启动模型\n"
 		return text + "\n\n排障需要机器数据时，可用 /status --json、/sessions --json、/outputs --json、/inputs --json、/usage --json、/model --json、/artifacts --json。", true, nil
 	}
 	if cmd == "/usage" {
@@ -287,6 +309,10 @@ func (g *Gateway) management(cmd, arg string, r core.Room, actor string) (string
 			pin = "是"
 		}
 		text := fmt.Sprintf("**本聊天状态**\n状态：%s\n项目：%s\n当前会话：`%s`\n原生会话：`%s`\n\n输入 · 排队：%v · 已交给原生：%v · 已消费待结果：%v · 结果未知：%v\n等待审批或回答：%v · 待交付输出：%v\n后台活动：%s · 监控保留：%s", phases[phase], r.ProjectID, session, native, inputs["queued"], inputs["sent"], inputs["consumed"], inputs["uncertain"], v["approvals"], v["pendingOutputs"], background, pin)
+		text += "\n后端：" + stringArg(v, "harness")
+		if model := stringArg(v, "harnessModel"); model != "" {
+			text += "\n已选模型：" + model
+		}
 		if mode := argsOf(v["permissionMode"]); mode != nil {
 			line := "\n权限模式：" + stringArg(mode, "requested")
 			if effective := stringArg(mode, "effective"); effective != "" {
@@ -312,7 +338,7 @@ func (g *Gateway) management(cmd, arg string, r core.Room, actor string) (string
 			}
 			text += "\n本地会话名：" + name
 			if stringArg(adoption, "harness") == "agy" {
-				text += "\n本地客户端：Antigravity (agy)（仅在线终端中继）"
+				text += "\n本地客户端：Antigravity (agy)"
 			}
 			holder := "否"
 			if boolArg(adoption, "holderActive") {
@@ -516,11 +542,40 @@ func (g *Gateway) command(ctx context.Context, r core.Room, m core.Message) erro
 		g.notify(r, "此操作需要项目维护者。", &m)
 		return nil
 	}
+	harness := g.defaultHarness(r)
+	if cmd == "/new" {
+		if arg != "" {
+			harness = arg
+		}
+		if err := g.checkHarness(r, harness, arg != "" || harness != "claude"); err != nil {
+			g.notify(r, "未新建会话："+err.Error(), &m)
+			return nil
+		}
+	}
 	if cmd == "/resume" {
 		id, err := g.store.ResolveSession(r.Key, arg)
 		if err != nil {
 			g.notify(r, "未切换会话："+err.Error()+"。用 /sessions 查看本聊天会话。", &m)
 			return nil
+		}
+		var targetHarness string
+		if err = g.store.DB.QueryRowContext(ctx, "SELECT harness FROM sessions WHERE room=? AND id=?", r.Key, id).Scan(&targetHarness); err != nil {
+			return err
+		}
+		// A previously bound terminal can still be selected for relay only.
+		adopted := false
+		if r.AdoptedState != "" {
+			rec, ok, err := g.store.AdoptedTopicByRoom(r.Key)
+			if err != nil {
+				return err
+			}
+			adopted = ok && rec.Session == id
+		}
+		if !adopted {
+			if err := g.checkHarness(r, targetHarness, core.HarnessCapabilitiesFor(targetHarness).NativeModelCatalog); err != nil {
+				g.notify(r, "未切换会话："+err.Error(), &m)
+				return nil
+			}
 		}
 		arg = id
 	}
@@ -543,7 +598,7 @@ func (g *Gateway) command(ctx context.Context, r core.Room, m core.Message) erro
 		if _, e := g.store.DB.Exec("DELETE FROM inbox WHERE room=? AND status='background'", r.Key); e != nil {
 			return e
 		}
-		if _, e := g.store.NewSession(r.Key); e != nil {
+		if _, e := g.store.NewHarnessSession(r.Key, harness); e != nil {
 			return e
 		}
 		g.removeAdoptEndpoint(r.Key)
@@ -552,7 +607,7 @@ func (g *Gateway) command(ctx context.Context, r core.Room, m core.Message) erro
 		}
 		g.clearAdoptNotice(r.Key)
 		g.clearProfileWait(r.Key)
-		g.notify(r, "已新建本聊天会话，旧运行未交付的补充已取消。", &m)
+		g.notify(r, "已新建本聊天会话（"+harness+"），旧运行未交付的补充已取消。", &m)
 	case "/stop":
 		text := "已停止本聊天运行、后台进程和待交付输入；未交付的补充已取消。上下文和会话 ID 保留，下条消息继续原会话；只有 /new 新建会话。"
 		if notice := g.adoptedTerminalStopNotice(r); notice != "" {

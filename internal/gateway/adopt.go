@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -190,6 +192,13 @@ func (g *Gateway) holderFor(room core.Room, sessionID string) (store.AdoptedTopi
 	if err != nil || !found || record.State != store.AdoptedOpen || record.Session != sessionID {
 		return store.AdoptedTopic{}, false
 	}
+	fresh, held, _ := g.resolveRecordedHolder(room, record)
+	return fresh, held
+}
+
+// A failed release or rediscovery must pause worker dispatch. Presentation
+// callers may omit a holder label when ownership cannot be read.
+func (g *Gateway) resolveRecordedHolder(room core.Room, record store.AdoptedTopic) (store.AdoptedTopic, bool, error) {
 	if g.holderAlive(record) {
 		// A live holder whose relay endpoint is unknown (for example after a
 		// gateway restart dropped it) gets one cached rediscovery so forwarding
@@ -199,25 +208,30 @@ func (g *Gateway) holderFor(room core.Room, sessionID string) (store.AdoptedTopi
 				g.setAdoptEndpoint(room.Key, holder.endpoint(record.Native))
 			}
 		}
-		return record, true
+		return record, true, nil
 	}
 	// The terminal may have restarted without calling attach/notify again.
 	// Rediscover it before giving up on forwarding; the scan is cached and only
 	// runs while the stored holder is missing or dead.
 	if holder, found := g.discoverAdoptedHolder(record); found {
 		if fresh, ok := g.adoptDiscoveredHolder(room.Key, record, holder); ok {
-			return fresh, true
+			return fresh, true, nil
 		}
+		return record, false, errors.New("cannot confirm the newly discovered terminal holder")
 	}
 	if record.HolderPID > 0 {
 		cleared, err := g.store.ClearAdoptionHolder(record.Native, record.HolderPID, record.HolderStarted)
-		if err == nil && cleared {
-			g.clearAdoptNotice(room.Key)
-			g.removeAdoptEndpoint(room.Key)
-			g.failForwarded(room, "holder_released")
+		if err != nil {
+			return record, false, err
 		}
+		if !cleared {
+			return record, false, errors.New("terminal ownership changed during release")
+		}
+		g.clearAdoptNotice(room.Key)
+		g.removeAdoptEndpoint(room.Key)
+		g.failForwarded(room, "holder_released")
 	}
-	return record, false
+	return record, false, nil
 }
 
 // adoptionHold is the dispatch-time safety net used by recovery and periodic
@@ -228,43 +242,59 @@ func (g *Gateway) adoptionHold(room core.Room) bool {
 	}
 	current, found, err := g.store.CurrentSession(room.Key)
 	if err != nil || !found {
-		return false
-	}
-	record, recFound, recErr := g.store.AdoptedTopicByRoom(room.Key)
-	if recErr == nil && recFound && record.State == store.AdoptedOpen && record.Session == current.ID && record.EffectiveHarness() == "agy" {
-		// An agy adoption is live-relay-only: never launch a Claude Code
-		// gateway worker for it, even after the terminal exits.
-		_, held := g.holderFor(room, current.ID)
-		if !held {
-			g.notifyAdoptOnce("agy-offline:"+room.Key, room, agyOfflineNotice, nil)
-		}
 		return true
 	}
-	_, held := g.holderFor(room, current.ID)
-	return held
+	record, found, err := g.store.AdoptedTopicByRoom(room.Key)
+	if err != nil || !found || record.State != store.AdoptedOpen {
+		return true
+	}
+	if record.Session != current.ID {
+		return false
+	}
+	record, held, err := g.resolveRecordedHolder(room, record)
+	if err != nil || held {
+		return true
+	}
+	if record.EffectiveHarness() != "claude" && (!record.OfflineTakeover || !g.allowsTerminalTakeover(room, current, record)) {
+		g.notifyAdoptOnce("agy-offline:"+room.Key, room, offlineNotice(record), nil)
+		return true
+	}
+	return false
 }
 
-// handleAgyUnrelayed intercepts non-relayed messages on an open agy topic
-// whose active session is still the adopted agy session. It prevents queueing
-// or launching a Claude Code worker and reports the offline/no-relay status.
-func (g *Gateway) handleAgyUnrelayed(room core.Room, m core.Message) bool {
+// handleTerminalUnrelayed reports when a local-only topic cannot accept this input.
+func (g *Gateway) handleTerminalUnrelayed(room core.Room, m core.Message) bool {
 	record, found, err := g.store.AdoptedTopicByRoom(room.Key)
-	if err != nil || !found || record.State != store.AdoptedOpen || record.EffectiveHarness() != "agy" {
+	if err != nil || !found || record.State != store.AdoptedOpen || record.EffectiveHarness() == "claude" {
 		return false
 	}
 	current, found, err := g.store.CurrentSession(room.Key)
 	if err != nil || !found || current.ID != record.Session {
 		return false
 	}
+	if g.allowsTerminalTakeover(room, current, record) && record.OfflineTakeover {
+		return false
+	}
 	_, _ = g.store.Insert(room.Key, m, "done")
 	if _, held := g.holderFor(room, record.Session); held {
-		g.audit(room.Key, "agy_topic_no_relay", core.Args{"native": record.Native, "message": m.ID})
-		g.notifyAdoptOnce("holder:"+room.Key, room, agyNoRelayNotice, &m)
+		g.audit(room.Key, record.EffectiveHarness()+"_topic_no_relay", core.Args{"native": record.Native, "message": m.ID})
+		notice := agyNoRelayNotice
+		if record.EffectiveHarness() == "codex" {
+			notice = "本机 Codex 仍持有该线程，当前无法向本地队列提交。请从原终端重新 notify。"
+		}
+		g.notifyAdoptOnce("holder:"+room.Key, room, notice, &m)
 		return true
 	}
-	g.audit(room.Key, "agy_topic_offline", core.Args{"native": record.Native, "message": m.ID})
-	g.notifyAdoptOnce("agy-offline:"+room.Key, room, agyOfflineNotice, &m)
+	g.audit(room.Key, record.EffectiveHarness()+"_topic_offline", core.Args{"native": record.Native, "message": m.ID})
+	g.notifyAdoptOnce("agy-offline:"+room.Key, room, offlineNotice(record), &m)
 	return true
+}
+
+func offlineNotice(record store.AdoptedTopic) string {
+	if record.EffectiveHarness() == "agy" {
+		return agyOfflineNotice
+	}
+	return fmt.Sprintf("本地 Codex 会话暂未交接。请确认本机线程和队列已停止，在同一配置环境下执行 `feishu-bot attach --harness codex --native %s --holder-pid 0 --cwd %q` 完成交接。", record.Native, record.Work)
 }
 
 // adoptedRoomBusy reports why a re-attach must not hand the native session to
@@ -552,7 +582,7 @@ func (g *Gateway) adoptedNativeModel(r core.Room, sessionID, profile string) boo
 		return false
 	}
 	record, found, err := g.store.AdoptedTopicByRoom(r.Key)
-	if err != nil || !found || record.State != store.AdoptedOpen || record.Session != sessionID || record.EffectiveHarness() == "agy" {
+	if err != nil || !found || record.State != store.AdoptedOpen || record.Session != sessionID || record.EffectiveHarness() != "claude" {
 		return false
 	}
 	project, ok := g.config.Project(r.ProjectID)

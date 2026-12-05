@@ -9,6 +9,7 @@ import (
 	"github.com/sean2077/feishu-bot/internal/core"
 	"github.com/sean2077/feishu-bot/internal/native"
 	"github.com/sean2077/feishu-bot/internal/store"
+	"github.com/sean2077/feishu-bot/internal/workspace"
 )
 
 // adoptEndpoint is the live local relay endpoint registered by the local
@@ -33,13 +34,14 @@ type adoptEndpoint struct {
 }
 
 func (e adoptEndpoint) effectiveHarness() string {
-	if strings.EqualFold(strings.TrimSpace(e.Harness), "agy") {
-		return "agy"
-	}
-	return "claude"
+	h, _ := validRequestHarness(e.Harness)
+	return h
 }
 
 func (e adoptEndpoint) hasTarget() bool {
+	if e.effectiveHarness() == "codex" {
+		return core.ValidThreadRoot(e.Native)
+	}
 	if e.effectiveHarness() == "agy" {
 		return strings.TrimSpace(e.AgyLSAddress) != ""
 	}
@@ -47,6 +49,12 @@ func (e adoptEndpoint) hasTarget() bool {
 }
 
 func (e adoptEndpoint) persistable() bool {
+	if e.effectiveHarness() == "codex" {
+		return core.ValidThreadRoot(e.Native)
+	}
+	if e.effectiveHarness() == "" {
+		return false
+	}
 	if !core.ValidThreadRoot(e.Native) {
 		return false
 	}
@@ -162,7 +170,7 @@ func (g *Gateway) relayTopicMessage(ctx context.Context, room core.Room, m core.
 	if err != nil || !found || current.ID != record.Session {
 		return false, nil
 	}
-	if _, held := g.holderFor(room, record.Session); !held {
+	if _, held, checkErr := g.resolveRecordedHolder(room, record); checkErr != nil || !held {
 		return false, nil
 	}
 	endpoint, ok := g.endpointFor(room.Key)
@@ -180,7 +188,16 @@ func (g *Gateway) relayTopicMessage(ctx context.Context, room core.Room, m core.
 	harness := record.EffectiveHarness()
 	text := g.relayWrapper(m, endpoint)
 	var outcome native.InboxOutcome
-	if harness == "agy" {
+	if harness == "codex" {
+		// Check that the session, cwd and local profile are still the registration's.
+		if !g.allowsTerminalTakeover(room, current, record) {
+			outcome = native.InboxNotSent
+		} else {
+			home, _ := os.UserHomeDir()
+			dir, _, _ := workspace.NativeProfile(harness, home)
+			outcome, err = native.SendCodex(ctx, g.config, dir, record.Work, record.Native, text)
+		}
+	} else if harness == "agy" {
 		outcome, err = g.agySender(ctx, endpoint.AgyBin, endpoint.AgyLSAddress, endpoint.AgyCSRFToken, record.Native, text)
 	} else {
 		outcome, err = g.adoptSender(ctx, endpoint.Socket, endpoint.Token, text)
@@ -205,6 +222,10 @@ func (g *Gateway) relayTopicMessage(ctx context.Context, room core.Room, m core.
 		}
 		_, _ = g.store.MarkForwarded(room.Key, m.ID, "cancelled")
 		g.audit(room.Key, "topic_forward_failed", core.Args{"count": 1, "reason": "inbox_submission", "message": m.ID, "harness": harness})
+		if harness == "codex" {
+			g.notifyAdoptOnce("relay-failed:"+room.Key, room, "未能向本机 Codex 排队，请核对终端和配置后重新发送。", &m)
+			return true, nil
+		}
 		if harness == "agy" {
 			notice := "转递给本地 Antigravity (agy) 会话失败；请检查本机终端状态或重新执行 feishu-bot notify 恢复连接，或发送 /new 开启新会话。"
 			if !g.holderAlive(record) {

@@ -21,7 +21,7 @@ import (
 	"github.com/sean2077/feishu-bot/internal/process"
 )
 
-var excluded = map[string]bool{".git": true, "node_modules": true, ".env": true, ".ssh": true, ".aws": true, ".azure": true, ".npmrc": true, ".pypirc": true, ".netrc": true, ".git-credentials": true, "state": true, "dist": true, ".claude": true}
+var excluded = map[string]bool{".git": true, "node_modules": true, ".env": true, ".ssh": true, ".aws": true, ".azure": true, ".npmrc": true, ".pypirc": true, ".netrc": true, ".git-credentials": true, "state": true, "dist": true, ".claude": true, ".codex": true, ".gemini": true}
 
 type seedLimit struct {
 	files int
@@ -171,28 +171,60 @@ func InheritedConfig() (home, dir string, override bool, err error) {
 	if err != nil {
 		return "", "", false, err
 	}
-	dir = os.Getenv("CLAUDE_CONFIG_DIR")
-	override = strings.TrimSpace(dir) != ""
-	if !override {
-		dir = filepath.Join(home, ".claude")
-	}
-	dir, err = filepath.Abs(dir)
-	if err != nil {
-		return "", "", false, err
-	}
-	dir, err = filepath.EvalSymlinks(dir)
-	if err != nil {
-		return "", "", false, errors.New("Claude config directory must exist for inherited configuration")
-	}
-	st, err := os.Stat(dir)
-	if err != nil || !st.IsDir() {
-		return "", "", false, errors.New("Claude config directory must be a directory")
-	}
-	return home, dir, override, nil
+	dir, override, err = NativeProfile("claude", home)
+	return home, dir, override, err
 }
 
-func inherited(w core.Workspace) (core.Workspace, error) {
-	home, dir, override, err := InheritedConfig()
+func profileDirectory(harness, home string) string {
+	switch harness {
+	case "claude", "":
+		return filepath.Join(home, ".claude")
+	case "codex":
+		return filepath.Join(home, ".codex")
+	case "agy":
+		return filepath.Join(home, ".gemini", "antigravity-cli")
+	}
+	return ""
+}
+
+// NativeProfile locates an existing inherited CLI profile without reading its credentials.
+func NativeProfile(harness, home string) (dir string, override bool, err error) {
+	dir = profileDirectory(harness, home)
+	if home == "" || dir == "" {
+		return "", false, errors.New("unknown native profile or user home")
+	}
+	overrideEnv := ""
+	switch harness {
+	case "", "claude":
+		overrideEnv = "CLAUDE_CONFIG_DIR"
+	case "codex":
+		overrideEnv = "CODEX_HOME"
+	case "agy":
+		overrideEnv = "ANTIGRAVITY_APP_DATA_DIR"
+	}
+	if value := os.Getenv(overrideEnv); overrideEnv != "" && strings.TrimSpace(value) != "" {
+		dir, override = value, true
+	}
+	dir, err = physicalDirectory(dir)
+	if err != nil {
+		return "", false, fmt.Errorf("%s config directory must exist for inherited configuration", harness)
+	}
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		return "", false, fmt.Errorf("%s config directory must be a directory", harness)
+	}
+	return dir, override, nil
+}
+
+func inherited(w core.Workspace, harness string) (core.Workspace, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return w, err
+	}
+	home, err = physicalDirectory(home)
+	if err != nil {
+		return w, err
+	}
+	dir, override, err := NativeProfile(harness, home)
 	if err != nil {
 		return w, err
 	}
@@ -363,7 +395,7 @@ func Prepare(c core.Config, room core.Room, session core.Session, p core.Project
 
 // PrepareContext preserves the durable room layout while allowing shutdown to
 // cancel seed copies and Git initialization before a native session is started.
-func PrepareContext(ctx context.Context, c core.Config, room core.Room, _ core.Session, p core.Project) (core.Workspace, error) {
+func PrepareContext(ctx context.Context, c core.Config, room core.Room, session core.Session, p core.Project) (core.Workspace, error) {
 	if err := ctx.Err(); err != nil {
 		return core.Workspace{}, err
 	}
@@ -395,6 +427,17 @@ func PrepareContext(ctx context.Context, c core.Config, room core.Room, _ core.S
 		return core.Workspace{}, err
 	}
 	w := core.Workspace{Root: root, Work: filepath.Join(root, "workspace"), Home: filepath.Join(root, "home"), Inbound: room.AttachmentDir(root), NativeConfig: "isolated", ConfigDirOverride: true}
+	harness := session.Harness
+	if harness == "" {
+		harness = "claude"
+	} // Migrated native IDs always identify Claude sessions.
+	if harness == "codex" || harness == "agy" {
+		w.Home = filepath.Join(root, harness+"-home")
+	}
+	w.ConfigDir = profileDirectory(harness, w.Home)
+	if w.ConfigDir == "" {
+		return w, errors.New("unknown native harness")
+	}
 	cwd := room.WorkingDirectory(p)
 	if cwd != "" {
 		work, err := physicalDirectory(cwd)
@@ -423,7 +466,6 @@ func PrepareContext(ctx context.Context, c core.Config, room core.Room, _ core.S
 			}
 		}
 	}
-	w.ConfigDir = filepath.Join(w.Home, ".claude")
 	if cwd == "" {
 		marker := filepath.Join(root, "seeded")
 		markerInfo, markerErr := os.Lstat(marker)
@@ -492,7 +534,7 @@ func PrepareContext(ctx context.Context, c core.Config, room core.Room, _ core.S
 		return w, err
 	}
 	if p.NativeConfig == "inherit" {
-		return inherited(w)
+		return inherited(w, harness)
 	}
 	return w, nil
 }

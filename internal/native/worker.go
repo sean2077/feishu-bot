@@ -150,7 +150,7 @@ func nativeModelLaunch(project core.Project, session core.Session) bool {
 	return session.NativeModel && project.NativeConfig == "inherit"
 }
 
-// NewFactory creates one persistent native Claude process for each admitted
+// NewFactory selects the native protocol bound to each admitted
 // conversation. Workspace policy and lifecycle admission remain in the host.
 func NewFactory(c core.Config, log core.Logger) core.WorkerFactory {
 	if log == nil {
@@ -160,6 +160,16 @@ func NewFactory(c core.Config, log core.Logger) core.WorkerFactory {
 		project, ok := c.Project(room.ProjectID)
 		if !ok {
 			return nil, fmt.Errorf("unknown conversation project")
+		}
+		harness := session.Harness
+		if harness == "" {
+			harness = "claude"
+		}
+		if !project.AllowsHarness(harness) {
+			return nil, fmt.Errorf("后端 %s 未在项目中启用", harness)
+		}
+		if harness != "claude" {
+			return NewHarnessWorker(ctx, c, room, session, workspace, onEvent)
 		}
 		c, err := workerConfig(c, project, session)
 		if err != nil {
@@ -276,72 +286,11 @@ func NewFactory(c core.Config, log core.Logger) core.WorkerFactory {
 		w.cmd = exec.Command(executable, launchArgs(c, project, session, workspace, settingsArg)...)
 		w.cmd.Dir = workspace.Work
 		w.cmd.Env = environmentList(env)
-		prepareProcess(w.cmd)
-		w.stdin, err = w.cmd.StdinPipe()
-		if err != nil {
-			rollback()
-			return nil, err
-		}
-		var stdoutWrite, stderrWrite *os.File
-		w.stdout, stdoutWrite, err = os.Pipe()
-		if err != nil {
-			_ = w.stdin.Close()
-			rollback()
-			return nil, err
-		}
-		w.stderr, stderrWrite, err = os.Pipe()
-		if err != nil {
-			_ = stdoutWrite.Close()
-			_ = w.stdout.Close()
-			_ = w.stdin.Close()
-			rollback()
-			return nil, err
-		}
-		w.cmd.Stdout = stdoutWrite
-		w.cmd.Stderr = stderrWrite
-		if err = w.cmd.Start(); err != nil {
-			_ = stdoutWrite.Close()
-			_ = stderrWrite.Close()
-			_ = w.stdout.Close()
-			_ = w.stderr.Close()
-			_ = w.stdin.Close()
-			rollback()
-			return nil, fmt.Errorf("start Claude native executable: %w", err)
-		}
-		_ = stdoutWrite.Close()
-		_ = stderrWrite.Close()
-		w.tree, err = attachProcess(w.cmd)
-		if err != nil {
-			_ = w.cmd.Process.Kill()
-			_ = w.cmd.Wait()
-			_ = w.stdout.Close()
-			_ = w.stderr.Close()
-			_ = w.stdin.Close()
-			rollback()
-			// The root is reaped, but registration failed before descendant ownership
-			// could be verified. Do not free the conversation/deployment lock.
-			if onEvent != nil {
-				confirmed := false
-				onEvent(core.WorkerEvent{Type: "exit", CleanupConfirmed: &confirmed})
-			}
-			return nil, err
-		}
-		go func() {
-			defer close(w.eventsDone)
-			for event := range w.events {
-				if onEvent != nil {
-					onEvent(event)
-				}
-				if event.Type == "exit" {
-					return
-				}
-			}
-		}()
 		w.hostRequests = make(map[string]chan string)
-		w.writer = newFrameWriter(workerCtx, w.stdin)
-		go w.readFrames()
-		go w.readStderr()
-		go w.waitProcess()
+		if err = w.startTransport("Claude", onEvent, w.readFrames); err != nil {
+			rollback()
+			return nil, err
+		}
 		go w.pumpInputs()
 		go func() {
 			timer := time.NewTimer(30 * time.Second)
@@ -353,7 +302,6 @@ func NewFactory(c core.Config, log core.Logger) core.WorkerFactory {
 				w.fail("Claude native initialization timed out", nil)
 			}
 		}()
-		go func() { <-workerCtx.Done(); w.beginStop() }()
 		if err = w.write(args{"type": "control_request", "request_id": w.initID, "request": initialization(project, c.Limits.ApprovalMS, w.projectPrompt, w.historyChatNames())}); err != nil {
 			w.fail("Claude initialization write failed", err)
 			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -368,6 +316,76 @@ func NewFactory(c core.Config, log core.Logger) core.WorkerFactory {
 		return w, nil
 	}
 }
+
+// startTransport connects the native child to bounded, serialized I/O and owns
+// its process tree until final events have drained. Each wire protocol supplies
+// its own stdout reader.
+func (w *worker) startTransport(name string, onEvent func(core.WorkerEvent), readFrames func()) error {
+	var err error
+	prepareProcess(w.cmd)
+	w.stdin, err = w.cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	var stdoutWrite, stderrWrite *os.File
+	w.stdout, stdoutWrite, err = os.Pipe()
+	if err != nil {
+		_ = w.stdin.Close()
+		return err
+	}
+	w.stderr, stderrWrite, err = os.Pipe()
+	if err != nil {
+		_ = stdoutWrite.Close()
+		_ = w.stdout.Close()
+		_ = w.stdin.Close()
+		return err
+	}
+	w.cmd.Stdout = stdoutWrite
+	w.cmd.Stderr = stderrWrite
+	if err = w.cmd.Start(); err != nil {
+		_ = stdoutWrite.Close()
+		_ = stderrWrite.Close()
+		_ = w.stdout.Close()
+		_ = w.stderr.Close()
+		_ = w.stdin.Close()
+		return fmt.Errorf("start %s native executable: %w", name, err)
+	}
+	_ = stdoutWrite.Close()
+	_ = stderrWrite.Close()
+	w.tree, err = attachProcess(w.cmd)
+	if err != nil {
+		_ = w.cmd.Process.Kill()
+		_ = w.cmd.Wait()
+		_ = w.stdout.Close()
+		_ = w.stderr.Close()
+		_ = w.stdin.Close()
+		// The root is reaped, but registration failed before descendant ownership
+		// could be verified. Do not free the conversation/deployment lock.
+		if onEvent != nil {
+			confirmed := false
+			onEvent(core.WorkerEvent{Type: "exit", CleanupConfirmed: &confirmed})
+		}
+		return err
+	}
+	go func() {
+		defer close(w.eventsDone)
+		for event := range w.events {
+			if onEvent != nil {
+				onEvent(event)
+			}
+			if event.Type == "exit" {
+				return
+			}
+		}
+	}()
+	w.writer = newFrameWriter(w.ctx, w.stdin)
+	go readFrames()
+	go w.readStderr()
+	go w.waitProcess()
+	go func() { <-w.ctx.Done(); w.beginStop() }()
+	return nil
+}
+
 func (w *worker) emit(event core.WorkerEvent) {
 	select {
 	case w.events <- event:

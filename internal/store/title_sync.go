@@ -43,8 +43,8 @@ func (s *Store) PrepareTitleSync(room, session, fallback string, refresh bool) (
 }
 
 func prepareTitleSync(tx *sql.Tx, room, session, fallback string, refresh bool) (SessionTitleSync, error) {
-	var name, automatic string
-	if err := tx.QueryRow(`SELECT coalesce(p.name,''),coalesce(p.native_title,'') FROM sessions s LEFT JOIN session_preferences p ON p.session=s.id AND p.room=s.room WHERE s.room=? AND s.id=? AND s.state='open'`, room, session).Scan(&name, &automatic); err != nil {
+	var name, automatic, harness string
+	if err := tx.QueryRow(`SELECT coalesce(p.name,''),coalesce(p.native_title,''),s.harness FROM sessions s LEFT JOIN session_preferences p ON p.session=s.id AND p.room=s.room WHERE s.room=? AND s.id=? AND s.state='open'`, room, session).Scan(&name, &automatic, &harness); err != nil {
 		return SessionTitleSync{}, err
 	}
 	if automatic == "" && fallback != "" {
@@ -52,6 +52,9 @@ func prepareTitleSync(tx *sql.Tx, room, session, fallback string, refresh bool) 
 			return SessionTitleSync{}, err
 		}
 		automatic = fallback
+	}
+	if !core.HarnessCapabilitiesFor(harness).NativeTitleSync {
+		return SessionTitleSync{}, nil
 	}
 	desired := name
 	if desired == "" {

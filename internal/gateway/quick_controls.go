@@ -75,32 +75,32 @@ func (g *Gateway) readQuick(token string) (quickControl, bool) {
 // Identical render context produces identical JSON. In particular, wall time
 // must not invalidate streaming snapshot deduplication or a frozen create body.
 func (g *Gateway) quickControls(r core.Room, session, turn, output string) []any {
-	return g.quickControlSet(r, session, turn, output, "", "", false)
+	return g.quickControlSet(r, session, turn, output, "", "", false, true)
 }
 
 // quickTurnControls carries the requester of the turn in the signed payload.
 // The requester is taken from the native anchor, never from a card callback.
-func (g *Gateway) quickTurnControls(r core.Room, session, turn, output, requester string) []any {
-	return g.quickControlSet(r, session, turn, output, "", requester, false)
+func (g *Gateway) quickTurnControls(r core.Room, session, turn, output, requester, harness string) []any {
+	return g.quickControlSet(r, session, turn, output, "", requester, false, core.HarnessCapabilitiesFor(harness).MidTurnSteer)
 }
 
 // A later failed delivery attempt gets new controls, while duplicate clicks on
 // the same visible attempt remain one-shot. The outbox ID itself stays stable.
 func (g *Gateway) quickOutputControls(r core.Room, session, output string, attempt int) []any {
-	return g.quickControlSet(r, session, "", output, "retry:"+strconv.Itoa(attempt), "", true)
+	return g.quickControlSet(r, session, "", output, "retry:"+strconv.Itoa(attempt), "", true, true)
 }
 
 // quickFinalControls is the compact terminal card: only status stays visible;
 // session/answer actions are folded into the overflow menu.
 func (g *Gateway) quickFinalControls(r core.Room, session, output string) []any {
-	return g.quickControlSet(r, session, "", output, "final", "", false)
+	return g.quickControlSet(r, session, "", output, "final", "", false, true)
 }
 
 func (g *Gateway) quickRevision(r core.Room, session, turn, output, salt string) string {
 	return core.Hash(jsonText([]string{r.Key, session, turn, output, salt}))[:32]
 }
 
-func (g *Gateway) quickControlSet(r core.Room, session, turn, output, salt, requester string, retry bool) []any {
+func (g *Gateway) quickControlSet(r core.Room, session, turn, output, salt, requester string, retry, supportsSupplement bool) []any {
 	if session == "" {
 		return nil
 	}
@@ -159,7 +159,7 @@ func (g *Gateway) quickControlSet(r core.Room, session, turn, output, salt, requ
 		core.Args{"tag": "hr", "element_id": "gateway_quick_div"},
 		core.Args{"tag": "column_set", "element_id": "gateway_quick_row", "flex_mode": "none", "horizontal_spacing": "medium", "columns": columns},
 	}
-	if turn != "" {
+	if turn != "" && supportsSupplement {
 		submit := makeButton("supplement", "发送", "primary_filled")
 		submit["name"] = "quick_supplement_submit"
 		submit["form_action_type"] = "submit"
@@ -556,6 +556,9 @@ func (g *Gateway) quickSupplement(ctx context.Context, r core.Room, a core.CardA
 		return "请稍后重新提交。", ctx.Err()
 	}
 	defer s.events.Unlock()
+	if !core.HarnessCapabilitiesFor(s.session.Harness).MidTurnSteer {
+		return "此后端暂不支持运行中补充。", nil
+	}
 	target, err := g.callbackTarget(ctx, r)
 	if err != nil {
 		return "", err

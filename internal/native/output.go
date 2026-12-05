@@ -1,6 +1,7 @@
 package native
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -42,6 +43,10 @@ func count(v any) (int64, bool) {
 	case int64:
 		if x >= 0 {
 			return x, true
+		}
+	case json.Number:
+		if n, err := x.Int64(); err == nil && n >= 0 {
+			return n, true
 		}
 	}
 	return 0, false

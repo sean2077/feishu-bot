@@ -8,16 +8,17 @@ Detailed lifecycle, exit codes, recovery semantics, and edge cases for the `feis
 - The target DM must configure `dms[].adoptRoots`, and its bound project must use `nativeConfig: "inherit"`.
 - If multiple DMs enable `adoptRoots`, pass `--user <open_id>`. Never guess a user ID.
 - `--config` defaults to `$FEISHU_BOT_CONFIG`, then `~/.feishu-bot/config.json`.
-- `--harness` auto-detects from `$CLAUDE_CODE_SESSION_ID` (`claude`) or `$ANTIGRAVITY_CONVERSATION_ID` (`agy`). Pass `--harness claude|agy` explicitly only when overriding.
+- `--harness` auto-detects from `$CLAUDE_CODE_SESSION_ID` (`claude`) or `$ANTIGRAVITY_CONVERSATION_ID` (`agy`), or `$CODEX_THREAD_ID` (`codex`). Pass `--harness claude|agy|codex` explicitly only when overriding.
 
 ## Harness Behavior Matrix
 
-| Capability | Claude Code (`claude`) | Antigravity (`agy`) |
-|---|---|---|
-| Working directory source | Local transcript under `$CLAUDE_CONFIG_DIR/projects` (revalidated against `adoptRoots`) | `--cwd`, Pane Registry, or current physical directory (revalidated against `adoptRoots`) |
-| Live relay channel | Native CC cross-session inbox socket/pipe + token | `agy agentapi send-message` via `ANTIGRAVITY_LS_ADDRESS` + `ANTIGRAVITY_CSRF_TOKEN` |
-| Automatic reply delivery | `feishu-bot hook claude prompt` + `stop` | `feishu-bot hook agy pre-invocation` + `stop` |
-| After local terminal exits | Gateway resumes same native session ID with inherited user Claude config | **No gateway takeover**; gateway replies once asking to reopen locally + `feishu-bot notify` or send `/new` |
+| Backend | Live owner messages | Automatic reply | Gateway takeover |
+|---|---|---|---|
+| Claude Code | Native CC inbox with a registered socket and token | `hook claude prompt` and `stop` | After terminal release, with its saved ID and inherited profile |
+| agy | `agy agentapi send-message` to the registered local language server | `hook agy pre-invocation` and `stop` | When enabled for the project and registered by a matching native profile. Earlier registrations and relay-only projects keep live forwarding |
+| Codex | `codex queue --thread <UUID> --message <text>` | `hook codex prompt` and `stop`, matched to the same thread and turn ID | Only after the local owner verifies the queue is drained, exits, and explicitly runs `attach --harness codex --native <UUID> --holder-pid 0 --cwd <dir>` |
+
+The gateway validates the physical working directory against the owner's adoption roots. Use the Codex Stop hook or explicit text when a paginated thread has no JSONL transcript. Codex hook installation is documented in [deployment](../../../docs/deployment.md#codex-和-agy-的终端接力).
 
 ## Zero-Double-Generation Mechanics
 
@@ -49,7 +50,7 @@ Detailed lifecycle, exit codes, recovery semantics, and edge cases for the `feis
 
 ### `attach` result states
 
-- `ok: true`, `state: "open"`: topic is bound. For Claude Code, tell the user `/exit` lets the topic take over; for `agy`, tell the user the topic relays while the terminal remains open.
+- `ok: true`, `state: "open"`: topic is bound. For Claude Code, tell the user `/exit` lets the topic take over; for agy and Codex, use the takeover conditions above.
 - `ok: false`, `state: "pending"`: still processing; check DM shortly, do not retry.
 - `ok: false`, `state: "uncertain"`: external write unconfirmed; inspect DM root message, never retry automatically.
 - 30-second timeout: result unconfirmed (request withdrawn only if not yet picked up); check Feishu before taking action.
@@ -63,7 +64,7 @@ Detailed lifecycle, exit codes, recovery semantics, and edge cases for the `feis
 
 ## Lifecycle, Discovery & Recovery
 
-- **Display identity**: root card title is `<session name> · <title>`. Claude root card shows cwd, native ID, and `claude --resume <ID>`; `agy` root card shows `Antigravity (agy) · 仅在线终端中继（终端退出后不支持网关续跑）`, cwd, and conversation ID. Appended replies and `topic reply` end with `— <session name> · <ID first 8>`.
+- **Display identity**: the root card shows the working directory, native ID and harness-specific takeover information. Topic replies identify the bound session.
 - **Lookup**: `feishu-bot topics [--native ID] [--all] [--json]` lists adopted topics (`name`, `native`, `harness`, `thread`, `root`, `state`, `holder_alive`, `last_active`, `topic_url`). Archived topics are hidden unless `--all` is passed and restore in place on owner message, `notify`, or `attach`.
 - **Restart & rediscovery**: persisted endpoints live in `dataDir/endpoints/<native>.json` (`0600`) and stay out of SQLite, logs, and audit. On gateway restart, endpoints restore while the same holder PID and start time remain alive. When a stored Claude holder is missing/dead, the gateway scans `$CLAUDE_CONFIG_DIR/sessions` (`entrypoint: cli` only) and falls back to Pane Registry v1 (`agent-panes`) on Windows/macOS/Linux to recover credentials (cached 30 seconds).
 - **Busy room protection**: if the gateway is actively running a turn, `notify` still appends the message but warns that local holder/endpoint registration was skipped; run `/stop` in the topic before taking over locally. Confirmed idle warm workers are retired automatically.

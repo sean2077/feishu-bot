@@ -70,12 +70,14 @@ type Room struct {
 	IdleNewSessionMS int64 `json:"idleNewSessionMs,omitempty"`
 }
 type Session struct {
-	ID        string `json:"id"`
-	RoomKey   string `json:"roomKey"`
-	CCID      string `json:"ccId,omitempty"`
-	State     string `json:"state"`
-	Profile   string `json:"profile,omitempty"`
-	CreatedAt int64  `json:"createdAt"`
+	Harness      string `json:"harness"`
+	HarnessModel string `json:"harnessModel,omitempty"`
+	ID           string `json:"id"`
+	RoomKey      string `json:"roomKey"`
+	CCID         string `json:"ccId,omitempty"`
+	State        string `json:"state"`
+	Profile      string `json:"profile,omitempty"`
+	CreatedAt    int64  `json:"createdAt"`
 	// NativeModel marks an adopted session that must resume with the Claude
 	// Code configuration the terminal used: the same model, effort and
 	// credential, not the gateway's model. The three launch fields carry the
@@ -237,6 +239,8 @@ type PreContext struct {
 }
 
 type Project struct {
+	DefaultHarness         string             `json:"defaultHarness,omitempty"`
+	AllowedHarnesses       []string           `json:"allowedHarnesses,omitempty"`
 	ID                     string             `json:"id"`
 	Maintainers            []string           `json:"maintainers"`
 	Owners                 []string           `json:"owners,omitempty"`
@@ -267,6 +271,90 @@ type Project struct {
 	Env            map[string]string `json:"env,omitempty"`
 	EnvPassthrough []string          `json:"envPassthrough,omitempty"`
 }
+
+// EffectiveDefaultHarness preserves the backend of pre-harness configurations.
+func (p Project) EffectiveDefaultHarness() string {
+	if p.DefaultHarness == "" {
+		return "claude"
+	}
+	return p.DefaultHarness
+}
+
+// AllowsHarness treats an omitted allowlist as the single project default.
+func (p Project) AllowsHarness(h string) bool {
+	if len(p.AllowedHarnesses) == 0 {
+		return h == p.EffectiveDefaultHarness()
+	}
+	for _, allowed := range p.AllowedHarnesses {
+		if h == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+func (c Config) UsesHarness(h string) bool {
+	if len(c.Projects) == 0 {
+		return h == "claude"
+	}
+	for _, p := range c.Projects {
+		if p.AllowsHarness(h) {
+			return true
+		}
+	}
+	return false
+}
+
+// HarnessCapabilities declares which gateway-managed features a native backend
+// implements. Callers gate behavior by capability instead of backend names.
+type HarnessCapabilities struct {
+	Attachments        bool
+	GatewayMCP         bool
+	MidTurnSteer       bool
+	ManualCompact      bool
+	NativeModelCatalog bool
+	NativeTitleSync    bool
+	OtherBots          bool
+}
+
+// HarnessCapabilitiesFor returns the declared capabilities for one harness.
+func HarnessCapabilitiesFor(h string) HarnessCapabilities {
+	switch h {
+	case "", "claude":
+		return HarnessCapabilities{
+			Attachments:        true,
+			GatewayMCP:         true,
+			MidTurnSteer:       true,
+			ManualCompact:      true,
+			NativeModelCatalog: false,
+			NativeTitleSync:    true,
+			OtherBots:          true,
+		}
+	case "codex":
+		return HarnessCapabilities{
+			Attachments:        true,
+			GatewayMCP:         true,
+			MidTurnSteer:       true,
+			ManualCompact:      true,
+			NativeModelCatalog: true,
+			NativeTitleSync:    true,
+			OtherBots:          true,
+		}
+	case "agy":
+		return HarnessCapabilities{
+			Attachments:        true,
+			GatewayMCP:         true,
+			MidTurnSteer:       false,
+			ManualCompact:      true,
+			NativeModelCatalog: true,
+			NativeTitleSync:    false,
+			OtherBots:          true,
+		}
+	default:
+		return HarnessCapabilities{}
+	}
+}
+
 type RuntimeConfig struct {
 	MaxWorkers        int    `json:"maxWorkers"`
 	MaxWorkersPerChat int    `json:"maxWorkersPerChat,omitempty"`
@@ -274,7 +362,31 @@ type RuntimeConfig struct {
 	IdleMS            int64  `json:"idleMs"`
 	IdleMinMS         int64  `json:"idleMinMs,omitempty"`
 	ClaudeExecutable  string `json:"claudeExecutable,omitempty"`
+	CodexExecutable   string `json:"codexExecutable,omitempty"`
+	AgyExecutable     string `json:"agyExecutable,omitempty"`
 }
+
+// HarnessExecutable returns the configured executable or its PATH lookup name.
+func (r RuntimeConfig) HarnessExecutable(h string) string {
+	switch h {
+	case "claude":
+		if r.ClaudeExecutable != "" {
+			return r.ClaudeExecutable
+		}
+	case "codex":
+		if r.CodexExecutable != "" {
+			return r.CodexExecutable
+		}
+	case "agy":
+		if r.AgyExecutable != "" {
+			return r.AgyExecutable
+		}
+	default:
+		return ""
+	}
+	return h
+}
+
 type ModelConfig struct {
 	BaseURL      string            `json:"baseUrl"`
 	TokenEnv     string            `json:"tokenEnv"`
@@ -456,6 +568,17 @@ type Worker interface {
 	Respond(context.Context, string, Args) error
 	Rename(context.Context, string) error
 	Stop(context.Context) error
+}
+
+// NativeModelOptions lists the model IDs offered by this running session.
+type NativeModelOptions struct {
+	Current string
+	IDs     []string
+}
+
+type NativeModelSelector interface {
+	NativeModels(context.Context) (NativeModelOptions, error)
+	SelectNativeModel(context.Context, string) error
 }
 
 // RequestContextProvider is implemented by a native worker that exposes the

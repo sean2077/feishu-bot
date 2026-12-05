@@ -3,7 +3,14 @@ package core
 import (
 	"context"
 	"net/url"
+	"regexp"
 )
+
+// Codex queue also accepts exact thread names. Require the canonical UUID so
+// an ambiguous display name cannot point a relay at another session.
+var codexThreadUUID = regexp.MustCompile(`(?i)^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
+
+func ValidCodexThreadID(id string) bool { return codexThreadUUID.MatchString(id) }
 
 // Adopted topic states are also written to the adopted_topics table. They are
 // repeated here so the CLI, transport and gateway share the report vocabulary
@@ -64,6 +71,8 @@ type AttachRequest struct {
 	ConfigPath      string `json:"configPath,omitempty"`
 	MessagingSocket string `json:"messagingSocket,omitempty"`
 	MessagingToken  string `json:"messagingToken,omitempty"`
+	ReleaseTerminal bool   `json:"releaseTerminal,omitempty"`
+	NativeProfile   string `json:"nativeProfile,omitempty"`
 	AgyLSAddress    string `json:"agyLsAddress,omitempty"`
 	AgyCSRFToken    string `json:"agyCsrfToken,omitempty"`
 	AgyBin          string `json:"agyBin,omitempty"`

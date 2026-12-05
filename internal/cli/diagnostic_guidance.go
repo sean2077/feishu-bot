@@ -18,6 +18,10 @@ func diagnosticRemedy(name string) string {
 		return "Install Git and make it visible to the service account. On Windows, use Git for Windows."
 	case name == "Claude Code":
 		return "Install native Claude Code or correct runtime.claudeExecutable, then rerun doctor under the service account."
+	case name == "codex CLI":
+		return "Install the native Codex CLI with app-server support, or correct runtime.codexExecutable."
+	case name == "agy CLI":
+		return "Install Antigravity CLI with ACP support, or correct runtime.agyExecutable."
 	case name == "configured Git Bash":
 		return "Set CLAUDE_CODE_GIT_BASH_PATH to Git for Windows bash.exe in the service environment."
 	case name == "data directory / SQLite":
@@ -48,7 +52,7 @@ func diagnosticNextSteps(r DoctorReport, probe, probeFeishu bool) []string {
 	} else if r.Verification["feishuIdentity"] != "passed" {
 		steps = append(steps, "Resolve the Feishu authentication/identity failure before testing incoming messages.")
 	}
-	if !probe {
+	if !probe && r.Verification["model"] != "not_applicable" {
 		steps = append(steps, "Optionally run doctor --probe for a potentially billable basic Messages response; streaming and tools remain unverified.")
 	}
 	steps = append(steps,

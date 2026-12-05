@@ -135,16 +135,12 @@ func runNotify(ctx context.Context, c core.Config, o Options, out io.Writer) err
 	harness := resolveHarness(o.Harness, o.AttachNative)
 	nativeID := strings.TrimSpace(o.AttachNative)
 	if nativeID == "" {
-		if harness == "agy" {
-			nativeID = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
-		} else {
-			nativeID = strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
-		}
+		nativeID = nativeIDFromEnv(harness)
 	}
 	if nativeID == "" {
 		msg := "not running inside Claude Code; pass --native"
-		if harness == "agy" {
-			msg = "not running inside Antigravity (agy); pass --native"
+		if harness != "claude" {
+			msg = "not running inside " + harness + "; pass --native"
 		}
 		result := notifyErrorResult(core.NotifyErrorInvalidRequest, msg)
 		printNotifyResult(out, o, result)
@@ -173,8 +169,8 @@ func runNotify(ctx context.Context, c core.Config, o Options, out io.Writer) err
 		agyCSRFToken    string
 		agyBin          string
 	)
-	if harness == "agy" {
-		info, infoErr := resolveAgySessionInfo(nativeID, o)
+	if harness != "claude" {
+		info, infoErr := resolveTerminalInfo(harness, nativeID, o)
 		if infoErr != nil {
 			result := notifyErrorResult(core.NotifyErrorInvalidRequest, infoErr.Error())
 			printNotifyResult(out, o, result)
@@ -303,6 +299,7 @@ func runNotify(ctx context.Context, c core.Config, o Options, out io.Writer) err
 		ConfigPath:      o.ConfigPath,
 		MessagingSocket: messagingSocket,
 		MessagingToken:  messagingToken,
+		NativeProfile:   terminalProfile(harness),
 		AgyLSAddress:    agyLSAddress,
 		AgyCSRFToken:    agyCSRFToken,
 		AgyBin:          agyBin,
@@ -346,8 +343,8 @@ func armNextStopNotify(c core.Config, o Options, user, harness, nativeID string,
 		ConfigPath:     o.ConfigPath,
 		ArmedAt:        time.Now().UnixMilli(),
 	}
-	if harness == "agy" {
-		if info, err := resolveAgySessionInfo(nativeID, o); err == nil {
+	if harness != "claude" {
+		if info, err := resolveTerminalInfo(harness, nativeID, o); err == nil {
 			if pending.CWD == "" {
 				pending.CWD = info.CWD
 			}
@@ -416,14 +413,10 @@ func topicReplyNative(o Options) (string, error) {
 	harness := resolveHarness(o.Harness, o.AttachNative)
 	nativeID := strings.TrimSpace(o.AttachNative)
 	if nativeID == "" {
-		if harness == "agy" {
-			nativeID = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
-		} else {
-			nativeID = strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
-		}
+		nativeID = nativeIDFromEnv(harness)
 	}
 	if nativeID == "" {
-		return "", errors.New("topic reply 需要 --native、CLAUDE_CODE_SESSION_ID 或 ANTIGRAVITY_CONVERSATION_ID")
+		return "", errors.New("topic reply 需要 --native、CLAUDE_CODE_SESSION_ID 、ANTIGRAVITY_CONVERSATION_ID 或 CODEX_THREAD_ID")
 	}
 	if !core.ValidThreadRoot(nativeID) {
 		return "", errors.New("--native 不是合法会话 ID")
@@ -551,7 +544,7 @@ Usage:
   feishu-bot notify [--config PATH]
                     (--summary-file PATH|- | --from-transcript | --arm-next-stop)
                     [--title TEXT] [--native ID] [--holder-pid PID] [--user OPEN_ID]
-                    [--harness claude|agy] [--cwd PATH] [--transcript-path PATH]
+                    [--harness claude|agy|codex] [--cwd PATH] [--transcript-path PATH]
                     [--name NAME] [--quiet|-q] [--json]
 
 The first call creates the topic; later calls append one reply to the same
@@ -568,11 +561,11 @@ const topicHelp = `Reply to a forwarded Feishu topic message from the local sess
 
 Usage:
   feishu-bot topic reply --message-id om_xxx (--text-file -|PATH | --from-transcript)
-                         [--native ID] [--harness claude|agy] [--transcript-path PATH]
+                         [--native ID] [--harness claude|agy|codex] [--transcript-path PATH]
                          [--config PATH] [--quiet|-q] [--json]
 
---native defaults to $CLAUDE_CODE_SESSION_ID (claude) or
-$ANTIGRAVITY_CONVERSATION_ID (agy). --config defaults to $FEISHU_BOT_CONFIG,
+--native defaults to $CLAUDE_CODE_SESSION_ID (claude), $ANTIGRAVITY_CONVERSATION_ID
+(agy), or $CODEX_THREAD_ID (Codex). --config defaults to $FEISHU_BOT_CONFIG,
 then ~/.feishu-bot/config.json. Normal final answers to forwarded messages are
 auto-delivered by the Stop hook; run topic reply directly only when overriding
 or customizing the reply. A successful manual reply clears any matching pending

@@ -113,6 +113,9 @@ func (g *Gateway) event(s *slot, ev core.WorkerEvent) {
 			s.turn.startupMs = ev.StartupMS
 		}
 		s.session.CCID = ev.CCID
+		if ev.Model != "" {
+			s.activeModel = ev.Model
+		}
 		if ev.PermissionMode != "" {
 			s.effectivePermissionMode = ev.PermissionMode
 		}
