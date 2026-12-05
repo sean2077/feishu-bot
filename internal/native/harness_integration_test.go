@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +18,64 @@ import (
 
 	"github.com/sean2077/feishu-bot/internal/core"
 )
+
+// A mock HTTP endpoint only controls model requests. The real agy process
+// may also contact other services independently of its proxy configuration.
+func loopbackOnly(interfaces []net.Interface) bool {
+	hasLoopback := false
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		if iface.Flags&net.FlagLoopback == 0 {
+			return false
+		}
+		hasLoopback = true
+	}
+	return hasLoopback
+}
+
+func requireAgyTestNetwork(t *testing.T) {
+	t.Helper()
+	const guidance = "run the agy fixture in a Linux container with --network none or an isolated network namespace with only loopback up"
+	if runtime.GOOS != "linux" {
+		t.Skip(guidance)
+	}
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Skipf("cannot verify network isolation: %v; %s", err, guidance)
+	}
+	if !loopbackOnly(interfaces) {
+		t.Skip(guidance)
+	}
+}
+
+func TestAgyFixtureLoopbackOnly(t *testing.T) {
+	up := net.FlagUp
+	loop := net.FlagLoopback
+	for _, tc := range []struct {
+		name  string
+		flags []net.Flags
+		want  bool
+	}{
+		{"loopback", []net.Flags{up | loop}, true},
+		{"inactive external interface", []net.Flags{up | loop, net.FlagBroadcast}, true},
+		{"active external interface", []net.Flags{up | loop, up | net.FlagPointToPoint}, false},
+		{"loopback down", []net.Flags{loop}, false},
+		{"only external", []net.Flags{up}, false},
+		{"no interfaces", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ifaces []net.Interface
+			for _, flags := range tc.flags {
+				ifaces = append(ifaces, net.Interface{Flags: flags})
+			}
+			if got := loopbackOnly(ifaces); got != tc.want {
+				t.Errorf("loopbackOnly(%v) = %v, want %v", tc.flags, got, tc.want)
+			}
+		})
+	}
+}
 
 // Set CODEX_NATIVE_PATH or AGY_NATIVE_PATH to opt in. Both the CLI profile
 // and the model endpoint are test-owned: a user account is never needed.
@@ -25,6 +85,9 @@ func TestRealManagedHarnessContract(t *testing.T) {
 			executable := os.Getenv(strings.ToUpper(harness) + "_NATIVE_PATH")
 			if executable == "" {
 				t.Skip("native executable path is not configured")
+			}
+			if harness == "agy" {
+				requireAgyTestNetwork(t)
 			}
 			f := newFixture(t)
 			f.session.Harness = harness
@@ -100,6 +163,9 @@ func TestRealManagedHarnessContract(t *testing.T) {
 				f.config.Projects[0].Env["GOOGLE_GEMINI_BASE_URL"] = server.URL
 			}
 			start := func() {
+				if harness == "agy" {
+					requireAgyTestNetwork(t)
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 				t.Cleanup(cancel)
 				w, err := NewHarnessWorker(ctx, f.config, core.Room{ProjectID: "p"}, f.session, f.workspace, func(ev core.WorkerEvent) {

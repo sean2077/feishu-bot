@@ -52,14 +52,24 @@ go build -trimpath -o ./bin/feishu-bot ./cmd/feishu-bot
 
 ## Codex 与 agy 原生协议回归
 
-`internal/native` 的协议用例覆盖会话身份、流式回答、审批归属和迟到的响应。可选择安装两个官方 CLI，再用下列命令验证实际进程。每个用例建立自己的临时配置和本机 HTTP 模型服务，从 CLI 返回的目录选择一个模型，发起首轮，再停止进程、按原生 ID 恢复并追问。用例检查实际发往模型服务的请求，从中核对所选模型与上一轮历史。
+`internal/native` 的协议用例覆盖会话身份、流式回答、审批归属和迟到的响应。实际进程用例为每个 CLI 建立临时配置和本机 HTTP 模型服务，从原生目录选择一个模型，发起首轮，再停止进程、按原生 ID 恢复并追问。用例检查发往模拟模型服务的请求，核对所选模型与上一轮历史。
+
+单独验证 Codex：
 
 ```sh
-CODEX_NATIVE_PATH="$(command -v codex)" AGY_NATIVE_PATH="$(command -v agy)" \
-  go test -race -count=1 -v ./internal/native -run '^TestRealManagedHarnessContract$'
+CODEX_NATIVE_PATH="$(command -v codex)" \
+  go test -race -count=1 -v ./internal/native -run '^TestRealManagedHarnessContract$/^codex$'
 ```
 
-确认对应子用例为 PASS。未指定某个可执行路径时该子用例会跳过。最终部署还应从真实飞书触发任务，检查流式回复、审批、停止和终端认领后的追问及回传。
+真实 agy 可能独立于模型请求连接其他服务。代理设置和模拟模型端点只控制部分流量。agy 子用例要求 Linux 网络命名空间中有已启用的回环接口，并且所有非回环接口均未启用。可预先准备本地测试镜像，在其中放入源码、Go 与 C 工具链、Go 依赖缓存及官方 agy，再断网运行。例如，本地镜像名为 `feishu-bot-protocol-test`，源码位于 `/src`，agy 位于 `/opt/test-bin/agy`：
+
+```sh
+docker run --rm --pull=never --network none -w /src \
+  -e GOPROXY=off -e AGY_NATIVE_PATH=/opt/test-bin/agy feishu-bot-protocol-test \
+  go test -race -count=1 -v ./internal/native -run '^TestRealManagedHarnessContract$/^agy$'
+```
+
+也可使用仅启用回环接口的独立 Linux 网络命名空间执行相同的 Go 测试。未指定 CLI 路径会跳过对应子用例；agy 在其他系统、网络接口不可核实或仍有外部接口启用时也会跳过。验收时逐项核对 `PASS` 和 `SKIP`。最终部署还应从真实飞书触发任务，检查流式回复、审批、停止和终端认领后的追问及回传。
 
 ## 平台 CI
 
