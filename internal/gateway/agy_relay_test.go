@@ -423,6 +423,7 @@ func TestLegacyAgyRegistrationRequiresFreshProfileToTakeOver(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "")
 	dir := filepath.Join(home, ".gemini", "antigravity-cli")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)

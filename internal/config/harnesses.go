@@ -26,14 +26,12 @@ func validateHarnesses(p core.Project) error {
 	if !p.AllowsHarness("codex") && !p.AllowsHarness("agy") {
 		return nil
 	}
-
-	// The native protocols cannot enforce Claude tool rules, inject a Claude
-	// settings file, or serve the gateway's fixed-action MCP tools.
-	hasAgentActions := false
-	for _, action := range p.Actions {
-		if p.PreContext == nil || action.ID != p.PreContext.Action || !action.ReadOnly {
-			hasAgentActions = true
-		}
+	// Mixed projects that also enable Claude may keep Claude-specific tool rules
+	// and settings files; those apply only to Claude sessions. Pure Codex/agy
+	// projects reject them upfront so administrators do not rely on unenforced
+	// Claude-only policies.
+	if p.AllowsHarness("claude") {
+		return nil
 	}
 	var incompatible []string
 	for _, f := range []struct {
@@ -41,9 +39,8 @@ func validateHarnesses(p core.Project) error {
 		configured bool
 	}{
 		{"allowedTools", len(p.AllowedTools) != 0},
-		{"actions", hasAgentActions},
-		{"settingsFile", p.SettingsFile != ""}, {"trustedConfigDir", p.TrustedConfigDir != ""},
-		{"permissionMode (select default)", p.PermissionMode != "default"},
+		{"settingsFile", p.SettingsFile != ""},
+		{"trustedConfigDir", p.TrustedConfigDir != ""},
 		{"bash.rejectCwdPrefix", p.Bash.RejectCwdPrefix},
 	} {
 		if f.configured {
@@ -51,7 +48,7 @@ func validateHarnesses(p core.Project) error {
 		}
 	}
 	if len(incompatible) > 0 {
-		return fmt.Errorf("Codex/agy do not implement these Claude project settings: %s", strings.Join(incompatible, ", "))
+		return fmt.Errorf("Codex/agy-only projects do not implement these Claude settings: %s", strings.Join(incompatible, ", "))
 	}
 	return nil
 }

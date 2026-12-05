@@ -18,6 +18,9 @@ const fixtureSessionID = "31415926-5358-4793-8238-000000000001"
 // This subprocess speaks the two public protocols independently of the
 // adapter. Its request IDs are numeric, unlike the client's string IDs.
 func fakeManagedHarness(mode string) int {
+	if scenario := os.Getenv("FAKE_HARNESS_SCENARIO"); scenario != "" {
+		return fakeFullHarness(mode, scenario)
+	}
 	agy := mode == "acp"
 	out := json.NewEncoder(os.Stdout)
 	send := func(f args) {
@@ -180,8 +183,8 @@ func TestManagedHarnessRequestsAndScope(t *testing.T) {
 					t.Fatal(err)
 				}
 				idle := f.wait(func(e core.WorkerEvent) bool { return e.Type == "activity" && e.State == "idle" })
-				if idle.Background == nil || *idle.Background != -1 {
-					t.Fatal("cannot reclaim a process with unknown background activity")
+				if idle.Background == nil || *idle.Background != 0 {
+					t.Fatal("completed turn after tool approval did not return to reclaimable idle")
 				}
 				ev = f.event("result")
 				want := "part decline"
@@ -245,8 +248,8 @@ func TestManagedCodexRejectsBroaderNativePolicy(t *testing.T) {
 			roots = append(roots, tt.root)
 		}
 		result := args{"approvalPolicy": tt.policy, "approvalsReviewer": tt.reviewer, "sandbox": args{"type": tt.sandbox, "networkAccess": tt.network, "writableRoots": roots}}
-		if got := codexWorkspacePolicy(result, cwd); got != tt.want {
-			t.Errorf("handshake %+v allowed=%v", tt, got)
+		if got := codexWorkspacePolicy(result, cwd, true, "on-request", "user"); got != tt.want {
+			t.Errorf("isolated handshake %+v allowed=%v", tt, got)
 		}
 	}
 }

@@ -104,6 +104,7 @@ func (g *Gateway) nativeModelCommand(r core.Room, actor, harness, arg string) (s
 		if err == nil {
 			s.mu.Lock()
 			s.session.HarnessModel = arg
+			s.activeModel = arg
 			s.mu.Unlock()
 		}
 		if err != nil {
@@ -128,6 +129,7 @@ func (g *Gateway) nativeModelCommand(r core.Room, actor, harness, arg string) (s
 	if err == nil {
 		s.mu.Lock()
 		s.session.HarnessModel = arg
+		s.activeModel = arg
 		s.mu.Unlock()
 		return "已切换至 " + arg + "。下一轮和重启后的原会话都将使用这个模型。", nil
 	}

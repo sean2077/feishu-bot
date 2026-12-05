@@ -14,6 +14,7 @@ func TestHarnessProfileIdentityAcrossIsolatedAndInheritedRooms(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("CODEX_HOME", filepath.Join(home, "custom-codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "missing-claude"))
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "")
 	c := core.Config{DataDir: t.TempDir()}
 	room := core.Room{Key: "room"}
 	unique := map[string]bool{}
@@ -33,5 +34,16 @@ func TestHarnessProfileIdentityAcrossIsolatedAndInheritedRooms(t *testing.T) {
 		if err != nil || w.ConfigDir != physicalDir || w.ConfigDirOverride != (h == "codex") {
 			t.Fatal(h, w, err)
 		}
+	}
+	// Verify ANTIGRAVITY_APP_DATA_DIR override is respected consistently by NativeProfile.
+	customAgy := filepath.Join(home, "custom-agy-data")
+	if err := os.MkdirAll(customAgy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", customAgy)
+	w, err := Prepare(c, room, core.Session{Harness: "agy"}, core.Project{NativeConfig: "inherit"})
+	physicalAgy, _ := filepath.EvalSymlinks(customAgy)
+	if err != nil || w.ConfigDir != physicalAgy || !w.ConfigDirOverride {
+		t.Fatalf("agy override = %+v %v", w, err)
 	}
 }

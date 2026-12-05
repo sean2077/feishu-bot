@@ -20,7 +20,7 @@ import (
 // beforeStart runs only after every local launch check has passed.
 func Interactive(ctx context.Context, c core.Config, r core.Room, s core.Session, w core.Workspace, input *os.File, out, errOut io.Writer, beforeStart func() error) error {
 	if s.Harness == "codex" {
-		if err := CheckCodexRelease(ctx, w.ConfigDir, s.CCID); err != nil {
+		if err := CheckCodexReleaseForConfig(ctx, c, w.ConfigDir, s.CCID); err != nil {
 			return err
 		}
 	}

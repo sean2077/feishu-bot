@@ -192,7 +192,7 @@ func (g *Gateway) usageReport(r core.Room) (core.Args, error) {
 		start = since.Int64
 	}
 	scope := "sdk_result_main_loop"
-	if usesTurnProtocol(harness) {
+	if core.HarnessCapabilitiesFor(harness).NativeModelCatalog {
 		scope = "native_turn"
 	}
 	return core.Args{"session": nullString(session), "harness": harness, "scope": scope, "since": start, "historyIncomplete": session != "" && (!since.Valid || prior.Int64 != 0 || pending > 0), "pendingResults": pending, "unidentifiedResults": unidentified.Int64 != 0, "latest": latest, "cumulative": core.Args{"results": results, "usage": usage, "reportedSubtotal": subtotal, "missing": missing, "models": modelValue, "modelsTruncated": truncated}, "cost": nil, "contextOccupancy": nil}, nil
@@ -214,7 +214,14 @@ func (g *Gateway) usageReply(r core.Room, arg string) (string, error) {
 	}
 	source := "口径：SDK result.usage，主循环每轮的已报告用量，不含子代理；不是当前上下文占用或账单。"
 	if report["scope"] == "native_turn" {
-		source = "当前后端未报告可按本轮核对的 token 用量，显示为未知。"
+		cum := argsOf(report["cumulative"])
+		results, _ := numberArg(cum, "results")
+		missing, _ := numberArg(cum, "missing")
+		if results > 0 && missing < results {
+			source = "口径：原生 CLI 每轮已报告的 token 用量；未报告字段显示为未知，不是账单。"
+		} else {
+			source = "口径：原生 CLI 暂未报告可按本轮核对的 token 用量，显示为未知。"
+		}
 	}
 	lines := []string{"**本会话使用量**", "会话：`" + fmt.Sprint(report["session"]) + "`", "统计起点：" + timeLabel(report["since"]), source}
 	if boolArg(report, "historyIncomplete") {

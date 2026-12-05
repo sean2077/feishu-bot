@@ -28,8 +28,13 @@ func HarnessEnvironment(c core.Config, w core.Workspace, p core.Project, harness
 		"TEMP", "TMP", "TMPDIR", "TERM", "COLORTERM", "NO_COLOR",
 		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
 		"http_proxy", "https_proxy", "all_proxy", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE")
+	if runtime.GOOS == "windows" {
+		copyKeys("SystemDrive", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS")
+	} else {
+		copyKeys("USER", "LOGNAME")
+	}
 	if w.NativeConfig == "inherit" {
-		copyKeys("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+		copyKeys("APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
 			"XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
 	} else if runtime.GOOS == "windows" {
 		env["APPDATA"] = filepath.Join(w.Home, "AppData", "Roaming")
@@ -40,6 +45,9 @@ func HarnessEnvironment(c core.Config, w core.Workspace, p core.Project, harness
 	env["USERPROFILE"] = w.Home
 	if harness == "codex" && w.ConfigDir != "" {
 		env["CODEX_HOME"] = w.ConfigDir
+	}
+	if harness == "agy" && w.ConfigDirOverride && w.ConfigDir != "" {
+		env["ANTIGRAVITY_APP_DATA_DIR"] = w.ConfigDir
 	}
 	// Service credentials may have deployment-specific names, including names
 	// otherwise allowlisted above. Never forward them through implicit inheritance.

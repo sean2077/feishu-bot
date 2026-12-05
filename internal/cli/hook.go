@@ -415,8 +415,10 @@ func runHook(_ context.Context, o Options, stdin io.Reader, stdout io.Writer) er
 	return nil
 }
 
-// Bind a Codex reply to the exact turn. A Stop for a neighbouring local turn
-// or a subagent sharing the parent session ID must not consume its response.
+// Bind a Codex reply to the exact turn when turn_id is supplied. A Stop for a
+// neighbouring local turn or a subagent sharing the parent session ID must not
+// consume its response. notify --arm-next-stop still dispatches when turn_id is
+// absent, and empty last_assistant_message falls back to the local rollout.
 func handleCodexHook(dataDir, configPath, event string, raw []byte) {
 	var in struct {
 		claudeStopInput
@@ -424,16 +426,29 @@ func handleCodexHook(dataDir, configPath, event string, raw []byte) {
 		HookEvent string `json:"hook_event_name"`
 		Prompt    string `json:"prompt"`
 	}
-	if json.Unmarshal(raw, &in) != nil || !core.ValidThreadRoot(in.SessionID) || !core.ValidThreadRoot(in.TurnID) {
+	if json.Unmarshal(raw, &in) != nil || !core.ValidThreadRoot(in.SessionID) {
 		return
 	}
-	path := pendingReplyPath(dataDir, in.SessionID+".codex."+in.TurnID)
 	if event == "prompt" && in.HookEvent == "UserPromptSubmit" {
+		if !core.ValidThreadRoot(in.TurnID) {
+			return
+		}
+		path := pendingReplyPath(dataDir, in.SessionID+".codex."+in.TurnID)
 		if id, ok := parseRelayForwardPrompt(in.Prompt); ok {
 			_ = writePendingJSON(dataDir, path, relayPendingReply{MessageID: id, Native: in.SessionID, Harness: "codex", ConfigPath: configPath, ArmedAt: time.Now().UnixMilli()})
 		}
 	} else if event == "stop" && in.HookEvent == "Stop" && !in.StopHookActive {
-		dispatchHookFiles(dataDir, configPath, "codex", in.SessionID, strings.TrimSpace(in.LastAssistantMessage), in.CWD, in.TranscriptPath, path)
+		replyPath := ""
+		if core.ValidThreadRoot(in.TurnID) {
+			replyPath = pendingReplyPath(dataDir, in.SessionID+".codex."+in.TurnID)
+		}
+		text := strings.TrimSpace(in.LastAssistantMessage)
+		if text == "" {
+			if fallback, err := readTranscriptText("codex", "", in.SessionID, in.TranscriptPath); err == nil {
+				text = strings.TrimSpace(fallback)
+			}
+		}
+		dispatchHookFiles(dataDir, configPath, "codex", in.SessionID, text, in.CWD, in.TranscriptPath, replyPath)
 	}
 }
 
@@ -588,7 +603,7 @@ func dispatchHookFiles(dataDir, fallbackConfig, harness, nativeID, text, hookCWD
 		return
 	}
 	cleanupStalePendingFiles(dataDir)
-	if pendingExists(replyPath) {
+	if replyPath != "" && pendingExists(replyPath) {
 		var pending relayPendingReply
 		if readPendingFile(replyPath, &pending) && pending.Harness == harness && claimPendingFile(replyPath, &pending) && pending.Harness == harness && !pendingExpired(pending.ArmedAt) && pending.MessageID != "" {
 			payloadPath, err := writeDetachedPayload(dataDir, text)

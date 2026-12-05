@@ -305,6 +305,56 @@ func (c Config) UsesHarness(h string) bool {
 	return false
 }
 
+// HarnessCapabilities declares which gateway-managed features a native backend
+// implements. Callers gate behavior by capability instead of backend names.
+type HarnessCapabilities struct {
+	Attachments        bool
+	GatewayMCP         bool
+	MidTurnSteer       bool
+	ManualCompact      bool
+	NativeModelCatalog bool
+	NativeTitleSync    bool
+	OtherBots          bool
+}
+
+// HarnessCapabilitiesFor returns the declared capabilities for one harness.
+func HarnessCapabilitiesFor(h string) HarnessCapabilities {
+	switch h {
+	case "", "claude":
+		return HarnessCapabilities{
+			Attachments:        true,
+			GatewayMCP:         true,
+			MidTurnSteer:       true,
+			ManualCompact:      true,
+			NativeModelCatalog: false,
+			NativeTitleSync:    true,
+			OtherBots:          true,
+		}
+	case "codex":
+		return HarnessCapabilities{
+			Attachments:        true,
+			GatewayMCP:         true,
+			MidTurnSteer:       true,
+			ManualCompact:      true,
+			NativeModelCatalog: true,
+			NativeTitleSync:    true,
+			OtherBots:          true,
+		}
+	case "agy":
+		return HarnessCapabilities{
+			Attachments:        true,
+			GatewayMCP:         true,
+			MidTurnSteer:       false,
+			ManualCompact:      true,
+			NativeModelCatalog: true,
+			NativeTitleSync:    false,
+			OtherBots:          true,
+		}
+	default:
+		return HarnessCapabilities{}
+	}
+}
+
 type RuntimeConfig struct {
 	MaxWorkers        int    `json:"maxWorkers"`
 	MaxWorkersPerChat int    `json:"maxWorkersPerChat,omitempty"`

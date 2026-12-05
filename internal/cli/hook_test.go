@@ -804,3 +804,56 @@ func TestCodexHooksReturnOneAnswerForTheForwardedTurn(t *testing.T) {
 		t.Fatal(calls, answer)
 	}
 }
+
+func TestCodexStopHookWithoutTurnIDAndTranscriptFallback(t *testing.T) {
+	cfg, data := writeHookTestConfig(t, t.TempDir())
+	unlock, err := workspace.Lock(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	profile := filepath.Join(home, ".codex")
+	t.Setenv("CODEX_HOME", profile)
+	nativeID := "00000000-0000-4000-8000-000000000099"
+	archDir := filepath.Join(profile, "archived_sessions")
+	if err := os.MkdirAll(archDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	head, _ := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]string{"id": nativeID, "cwd": work}})
+	rollout := filepath.Join(archDir, "rollout-2026-"+nativeID+".jsonl")
+	body := string(head) + "\n" + `{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"from archived rollout"}]}}` + "\n"
+	if err := os.WriteFile(rollout, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Arm a next-stop notify (no turn_id needed).
+	notifyPath := pendingNotifyPath(data, nativeID)
+	if err := writePendingJSON(data, notifyPath, relayPendingNotify{Native: nativeID, Harness: "codex", ConfigPath: cfg, ArmedAt: time.Now().UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	original := spawnDetachedHook
+	t.Cleanup(func() { spawnDetachedHook = original })
+	var gotText string
+	spawnDetachedHook = func(args []string) error {
+		for i, a := range args {
+			if a == "--summary-file" {
+				b, _ := os.ReadFile(args[i+1])
+				gotText = string(b)
+				_ = os.Remove(args[i+1])
+			}
+		}
+		return nil
+	}
+	// Empty turn_id and empty last_assistant_message -> falls back to archived Codex rollout.
+	payload, _ := json.Marshal(map[string]any{"hook_event_name": "Stop", "session_id": nativeID, "last_assistant_message": ""})
+	var out bytes.Buffer
+	if err := runHook(context.Background(), Options{HookHarness: "codex", HookEvent: "stop", ConfigPath: cfg}, bytes.NewReader(payload), &out); err != nil {
+		t.Fatal(err)
+	}
+	if gotText != "from archived rollout" {
+		t.Fatalf("gotText = %q, want %q", gotText, "from archived rollout")
+	}
+}

@@ -110,6 +110,9 @@ func validateProjectEnvironment(p *core.Project, derived map[string]string) erro
 		if (p.AllowsHarness("codex") || p.AllowsHarness("agy")) && strings.EqualFold(name, "CODEX_HOME") {
 			return fail(name, "native profile location is controlled by nativeConfig")
 		}
+		if p.AllowsHarness("agy") && strings.EqualFold(name, "ANTIGRAVITY_APP_DATA_DIR") {
+			return fail(name, "native profile location is controlled by nativeConfig")
+		}
 		if reason, ok := reservedProjectEnv(name, derived); ok {
 			return fail(name, reason)
 		}
@@ -245,7 +248,7 @@ func Parse(data []byte, baseDir string) (core.Config, error) {
 			}
 		}
 		mode := "acceptEdits"
-		if selection.AllowsHarness("codex") || selection.AllowsHarness("agy") {
+		if selection.EffectiveDefaultHarness() != "claude" {
 			mode = "default"
 		}
 		if v, ok := p["autoApproveWorkspace"]; ok {
@@ -758,12 +761,6 @@ func validate(c *core.Config, base string) error {
 		if g.AllowAllMembers && (project.AllowsHarness("codex") || project.AllowsHarness("agy")) {
 			return errors.New("allowAllMembers is incompatible with Codex/agy; list trusted members or use a Claude-only project")
 		}
-		if !project.AllowsHarness("claude") && g.AllowOtherBots {
-			return errors.New("allowOtherBots requires a Claude-enabled project")
-		}
-		if (project.AllowsHarness("codex") || project.AllowsHarness("agy")) && g.TopicHistory == "chat" {
-			return errors.New("topicHistory chat requires a Claude-only project")
-		}
 		if g.AllowOtherBots && g.ChatID == core.AnyGroupChatID {
 			return errors.New("allowOtherBots requires an explicit group")
 		}
@@ -827,9 +824,6 @@ func validate(c *core.Config, base string) error {
 		seen[dm.UserID] = true
 		if dm.IdleNewSessionMS < 0 || dm.IdleNewSessionMS > 30*86400000 {
 			return fmt.Errorf("dms[%d].idleNewSessionMs: invalid integer", i)
-		}
-		if p, _ := c.Project(dm.ProjectID); len(dm.HistoryChats) > 0 && (p.AllowsHarness("codex") || p.AllowsHarness("agy")) {
-			return errors.New("dms[].historyChats requires a Claude-only project")
 		}
 		if len(dm.HistoryChats) > 32 {
 			return errors.New("too many DM historyChats entries")

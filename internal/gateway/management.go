@@ -216,15 +216,22 @@ func (g *Gateway) statusView(r core.Room) (core.Args, error) {
 			view["nativeSessionId"] = saved.CCID
 		}
 	}
-	if usesTurnProtocol(harness) {
+	caps := core.HarnessCapabilitiesFor(harness)
+	if caps.NativeModelCatalog {
 		if saved != nil && saved.HarnessModel != "" {
 			view["harnessModel"] = saved.HarnessModel
 		}
 		delete(view, "profile")
 		delete(view, "profileSource")
-		delete(view, "titleSync")
 		delete(view, "requestedProfile")
-		view["permissionMode"] = core.Args{"requested": "default", "effective": effectivePermissionMode}
+		requestedMode := project.PermissionMode
+		if requestedMode == "" {
+			requestedMode = "default"
+		}
+		view["permissionMode"] = core.Args{"requested": requestedMode, "effective": effectivePermissionMode}
+	}
+	if !caps.NativeTitleSync {
+		delete(view, "titleSync")
 	}
 	return view, nil
 }
@@ -241,7 +248,7 @@ func (g *Gateway) management(cmd, arg string, r core.Room, actor string) (string
 	}
 	manage := canManage(r, actor)
 	if cmd == "/help" {
-		text := "**日常对话**\n群里请明确 @ 机器人；私聊直接发送。忙时普通消息仍交给原生会话处理。\nClaude 会话可用 /btw 正文 或 /ps 正文补充当前任务。Codex 和 agy 的普通消息顺序进入下一轮。\n\n**查看与回答**\n/status 当前工作、待回答事项及交付情况\n/sessions [关键词] 搜索本聊天历史会话并翻页\n/inputs 每条待处理输入、等待原因和可申请取消范围\n/outputs 尚未完整送达的回复和文件\n/usage 查看当前会话已记录的用量；Codex 和 agy 的 token 用量显示为未知\n/answer 请求ID 回答（多题也可使用卡片）\n/feedback 有用 或 /feedback 无用：引用原回答卡投票，群里请明确 @ 我\n\n**会话管理**\n/stop 停止运行，保留上下文；下条消息继续\n/compact [说明] 在 Claude 会话的轮次边界执行原生压缩\n/new [claude|codex|agy] 使用项目允许的后端新建会话\n/resume 会话ID 选择本聊天历史\n/cancel-input 输入ID 取消经核实尚未交给原生进程的输入\n/discard-output 输出ID 放弃同轮依赖交付，原生任务继续、不标 Done\n/retry-output 输出ID 明确补发；结果未知时可能重复\n"
+		text := "**日常对话**\n群里请明确 @ 机器人；私聊直接发送。忙时普通消息仍交给原生会话处理。\nClaude 和 Codex 会话可用 /btw 正文 或 /ps 正文向当前任务补充输入；agy 的普通消息在当前轮结束后按顺序处理。\n\n**查看与回答**\n/status 当前工作、待回答事项及交付情况\n/sessions [关键词] 搜索本聊天历史会话并翻页\n/inputs 每条待处理输入、等待原因和可申请取消范围\n/outputs 尚未完整送达的回复和文件\n/usage 查看当前会话已报告的 token 用量，不估造费用或账单\n/answer 请求ID 回答（多题也可使用卡片）\n/feedback 有用 或 /feedback 无用：引用原回答卡投票，群里请明确 @ 我\n\n**会话管理**\n/stop 停止运行，保留上下文；下条消息继续\n/compact [说明] 在轮次边界执行原生上下文压缩\n/new [claude|codex|agy] 使用项目允许的后端新建会话\n/resume 会话ID 选择本聊天历史\n/cancel-input 输入ID 取消经核实尚未交给原生进程的输入\n/discard-output 输出ID 放弃同轮依赖交付，原生任务继续、不标 Done\n/retry-output 输出ID 明确补发；结果未知时可能重复\n"
 		if manage {
 			text += "你可以管理本聊天会话。工具审批仍限项目维护者。"
 		} else {
@@ -565,7 +572,7 @@ func (g *Gateway) command(ctx context.Context, r core.Room, m core.Message) erro
 			adopted = ok && rec.Session == id
 		}
 		if !adopted {
-			if err := g.checkHarness(r, targetHarness, usesTurnProtocol(targetHarness)); err != nil {
+			if err := g.checkHarness(r, targetHarness, core.HarnessCapabilitiesFor(targetHarness).NativeModelCatalog); err != nil {
 				g.notify(r, "未切换会话："+err.Error(), &m)
 				return nil
 			}

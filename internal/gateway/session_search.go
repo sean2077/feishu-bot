@@ -131,7 +131,7 @@ func (g *Gateway) sessionPage(r core.Room, arg string) (sessionListPage, error) 
 	project, _ := g.config.Project(r.ProjectID)
 	p.Profiles = make(map[string]config.ModelSelection, len(items))
 	for _, item := range items {
-		if usesTurnProtocol(item.Harness) {
+		if core.HarnessCapabilitiesFor(item.Harness).NativeModelCatalog {
 			model := item.HarnessModel
 			if model == "" {
 				model = "原生默认"

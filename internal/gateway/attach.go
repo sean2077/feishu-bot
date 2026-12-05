@@ -367,7 +367,15 @@ func (g *Gateway) existingAdoption(ctx context.Context, req core.AttachRequest, 
 				return core.AttachResult{}, err
 			}
 			if len(pending) > 0 {
-				return core.AttachResult{}, errors.New("已有转递仍待回执，请先确认本机队列及未回复消息")
+				if room, ok := g.roomFromKey(record.Room); ok && !g.holderAlive(record) {
+					// The local terminal and daemon have already been confirmed
+					// released above. Mark any unanswered forwarded rows as
+					// uncertain (never replayed) so explicit handoff does not
+					// deadlock waiting on the 30s background sweep.
+					g.failForwarded(room, "holder_released")
+				} else {
+					return core.AttachResult{}, errors.New("已有转递仍待回执，请先确认本机队列及未回复消息")
+				}
 			}
 		}
 		if err = g.upgradeTerminalRegistration(record, req.NativeProfile); err != nil {
@@ -436,7 +444,7 @@ func (g *Gateway) attach(ctx context.Context, req core.AttachRequest) (core.Atta
 		if profileErr != nil {
 			return core.AttachResult{}, profileErr
 		}
-		if err := native.CheckCodexRelease(ctx, dir, req.Native); err != nil {
+		if err := native.CheckCodexReleaseForConfig(ctx, g.config, dir, req.Native); err != nil {
 			return core.AttachResult{}, err
 		}
 		if _, _, live := native.FindLivePaneEntry("", "codex", req.Native, 0, 0); live {
@@ -483,7 +491,7 @@ func (g *Gateway) attach(ctx context.Context, req core.AttachRequest) (core.Atta
 	var override bool
 	if harness != "claude" {
 		if strings.TrimSpace(req.CWD) == "" {
-			return core.AttachResult{}, errors.New("agy 会话认领需要有效的工作目录")
+			return core.AttachResult{}, fmt.Errorf("%s 会话认领需要有效的工作目录", harness)
 		}
 		work, err = workspace.PhysicalDirectory(req.CWD)
 		if err != nil {

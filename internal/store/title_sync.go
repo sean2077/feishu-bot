@@ -53,8 +53,7 @@ func prepareTitleSync(tx *sql.Tx, room, session, fallback string, refresh bool) 
 		}
 		automatic = fallback
 	}
-	// Codex and agy use the same Feishu catalogue but do not rename the native thread.
-	if harness != "claude" {
+	if !core.HarnessCapabilitiesFor(harness).NativeTitleSync {
 		return SessionTitleSync{}, nil
 	}
 	desired := name

@@ -57,6 +57,7 @@ type slot struct {
 	activeRequests                      int
 	turn                                *turnTiming
 	startupMs                           int64
+	activeModel                         string
 	effectivePermissionMode             string
 	titleSync                           *sessionTitleSync
 	// topicRootUnavailable names the session whose topic root was fetched
@@ -1410,7 +1411,8 @@ func (g *Gateway) dispatch(r core.Room) (err error) {
 			continue
 		}
 		s.mu.Lock()
-		blocked := (usesTurnProtocol(s.session.Harness) && len(s.deliveries) != 0) || s.compacting != "" || (d.Command != nil && (s.busy || len(s.deliveries) > 0 || s.activeRequests > 0))
+		caps := core.HarnessCapabilitiesFor(s.session.Harness)
+		blocked := (!caps.MidTurnSteer && len(s.deliveries) != 0) || s.compacting != "" || (d.Command != nil && (s.busy || len(s.deliveries) > 0 || s.activeRequests > 0))
 		s.mu.Unlock()
 		if blocked || (d.Command != nil && g.approvalCount(s.session.ID) > 0) {
 			return nil

@@ -144,7 +144,7 @@ func (g *Gateway) notifyValidation(req core.NotifyRequest) (core.Project, string
 func (g *Gateway) notifyWork(req core.NotifyRequest, harness, expected string) (string, string, *core.AdoptError) {
 	if harness != "claude" {
 		if strings.TrimSpace(req.CWD) == "" {
-			return "", "", notifyError(core.NotifyErrorInvalidRequest, "agy 会话通知需要有效的工作目录")
+			return "", "", notifyError(core.NotifyErrorInvalidRequest, harness+" 会话通知需要有效的工作目录")
 		}
 		work, err := workspace.PhysicalDirectory(req.CWD)
 		if err != nil {

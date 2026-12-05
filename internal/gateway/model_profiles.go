@@ -65,7 +65,7 @@ func (g *Gateway) roomModelSelection(r core.Room, project core.Project, sessionI
 }
 
 func (g *Gateway) sessionProfile(s *core.Session) error {
-	if usesTurnProtocol(s.Harness) {
+	if core.HarnessCapabilitiesFor(s.Harness).NativeModelCatalog {
 		return nil
 	}
 	p, err := g.store.Preferences(s.RoomKey, s.ID)
@@ -92,7 +92,7 @@ func (g *Gateway) currentSession(r core.Room) (string, error) {
 // idle generation and never cancels queued inbox items or rotates the native ID.
 func (g *Gateway) prepareProfile(r core.Room) (bool, error) {
 	active, found, err := g.store.CurrentSession(r.Key)
-	if err != nil || !found || usesTurnProtocol(active.Harness) {
+	if err != nil || !found || core.HarnessCapabilitiesFor(active.Harness).NativeModelCatalog {
 		return true, err
 	}
 	id := active.ID
@@ -169,7 +169,7 @@ func (g *Gateway) profileInputs(r core.Room, inputs []core.Delivery) ([]core.Del
 		return inputs, nil
 	}
 	active, found, err := g.store.CurrentSession(r.Key)
-	if err != nil || !found || usesTurnProtocol(active.Harness) {
+	if err != nil || !found || core.HarnessCapabilitiesFor(active.Harness).NativeModelCatalog {
 		return inputs, err
 	}
 	id := active.ID
@@ -216,7 +216,7 @@ func (g *Gateway) modelCommand(r core.Room, m core.Message, arg string) error {
 	if err != nil {
 		return err
 	}
-	if usesTurnProtocol(h) {
+	if core.HarnessCapabilitiesFor(h).NativeModelCatalog {
 		text, err := g.nativeModelCommand(r, m.SenderID, h, arg)
 		if err != nil {
 			return err
@@ -321,7 +321,7 @@ func (g *Gateway) renameCommand(r core.Room, m core.Message, name string) error 
 	if err != nil {
 		return err
 	}
-	if usesTurnProtocol(h) {
+	if !core.HarnessCapabilitiesFor(h).NativeTitleSync {
 		g.notify(r, "已保存飞书会话名称。", &m)
 		return nil
 	}

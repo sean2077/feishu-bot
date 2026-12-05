@@ -222,8 +222,8 @@ func nativeIDFromEnv(h string) string {
 	return strings.TrimSpace(os.Getenv(key))
 }
 
-func terminalProfile(h string, holderKnown bool) string {
-	if h == "claude" || !holderKnown {
+func terminalProfile(h string) string {
+	if h == "claude" {
 		return ""
 	}
 	home, err := os.UserHomeDir()
@@ -233,9 +233,6 @@ func terminalProfile(h string, holderKnown bool) string {
 	dir, _, err := workspace.NativeProfile(h, home)
 	if err != nil {
 		return ""
-	}
-	if h == "agy" && os.Getenv("ANTIGRAVITY_APP_DATA_DIR") != "" {
-		dir = os.Getenv("ANTIGRAVITY_APP_DATA_DIR")
 	}
 	physical, err := workspace.PhysicalDirectory(dir)
 	if err != nil {
@@ -302,10 +299,16 @@ func resolveTerminalInfo(harness, nativeID string, o Options) (terminalSessionIn
 		info.TranscriptPath = strings.TrimSpace(paneEntry.TranscriptPath)
 	}
 	if harness == "codex" {
-		dir := terminalProfile(harness, true)
+		dir := terminalProfile(harness)
 		if tr, err := native.CodexTranscript(dir, nativeID, info.TranscriptPath); err == nil {
-			if o.AttachCWD != "" && !core.SamePath(o.AttachCWD, tr.CWD) {
-				return info, errors.New("working directory does not match the Codex session")
+			if o.AttachCWD != "" {
+				expected, physErr := workspace.PhysicalDirectory(o.AttachCWD)
+				if physErr != nil {
+					expected = o.AttachCWD
+				}
+				if !core.SamePath(expected, tr.CWD) {
+					return info, errors.New("working directory does not match the Codex session")
+				}
 			}
 			info.CWD = tr.CWD
 			info.TranscriptPath = tr.Path
@@ -536,7 +539,7 @@ func runAttach(ctx context.Context, c core.Config, o Options, out io.Writer) err
 		MessagingSocket: messagingSocket,
 		MessagingToken:  messagingToken,
 		ReleaseTerminal: harness == "codex" && o.AttachHolderSet && holderPID == 0,
-		NativeProfile:   terminalProfile(harness, holderPID > 0 || o.AttachHolderSet),
+		NativeProfile:   terminalProfile(harness),
 		AgyLSAddress:    agyLSAddress,
 		AgyCSRFToken:    agyCSRFToken,
 		AgyBin:          agyBin,

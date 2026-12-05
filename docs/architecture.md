@@ -31,7 +31,7 @@ flowchart TD
 
 生产路径不加载 Node.js 或 TypeScript Agent SDK。Go 原生宿主直接实现 CLI 的双向控制协议；协议兼容性由固定 Claude 版本的真实进程回归验证（见[验证与验收](validation.md)），不能仅靠结构体编译成功来证明。飞书长连接使用官方 Go SDK 的公开 protobuf 帧定义，连接生命周期由可取消的 Go 适配层管理。同聊天消息进入稳定的有界队列，回调另有独立队列；队列及处理 context 属于整个服务生命周期，短暂重连不取消已接收的处理或丢弃队列，也不等待慢处理才建立新连接。ACK 始终属于接收该事件的旧 socket，晚到 ACK 失败不能关闭新连接；服务停止时统一取消处理并等待退出。
 
-网关使用同一套 Worker 生命周期和回复事件。`sessions.harness` 绑定每个会话的原生协议。Claude 使用双向 `stream-json`，Codex 使用 app-server 的 `thread/start|resume`、`turn/start` 与 turn/item 事件，agy 使用 ACP 的 session、prompt 与权限请求。两个新适配器按轮从 SQLite 接收输入，按原生会话和本轮输入关联输出。原生审批经网关绑定到已有飞书卡片；只回传本次决定。
+网关使用同一套 Worker 生命周期、能力声明（`core.HarnessCapabilities`）和回复事件。`sessions.harness` 绑定每个会话的原生协议。Claude 使用双向 `stream-json`，Codex（`codex_worker.go`）使用 app-server 的 `thread/start|resume`、`turn/start`、`turn/steer`、`thread/compact/start`、`thread/name/set`、多模态 `UserInput` 及推理／用量／提问／审批事件，agy（`agy_worker.go`）使用 ACP（默认启用 `--disable-telemetry`）的 session、prompt、image、`agent_thought_chunk`、`usage_update` 与权限请求；两者复用共享 JSON-RPC stdio 传输（非阻塞异步出站回复）和每 Worker 独占的 loopback HTTP MCP 桥接（随机 Bearer 令牌仅经 stdio 控制帧传递，不进入子进程环境变量），直接复用 `worker.mcp()` 提供飞书历史、附件取回、文件发送、固定操作与 `mention_bot`。原生审批与多题追问经网关绑定到已有飞书卡片，只回传本次决定。
 
 ## 房间、会话与输入
 

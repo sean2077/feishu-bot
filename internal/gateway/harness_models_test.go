@@ -95,6 +95,23 @@ func TestNativeModelCommandUsesCurrentAccountAndIdleManager(t *testing.T) {
 			if model.changes != 1 {
 				t.Fatal("re-selecting current model sent a needless change")
 			}
+			// Regression: tool activity during a turn must not permanently pin
+			// background != 0 or block /model and idle reclamation afterward.
+			f.send(f.message("toolturn", "run a tool", "member"))
+			d2 := f.delivery(w)
+			w.emit(core.WorkerEvent{Type: "activity", Phase: "tool_start", Tool: "commandExecution", ToolUseID: "t1"})
+			w.emit(core.WorkerEvent{Type: "activity", Phase: "tool_end", Tool: "commandExecution", ToolUseID: "t1"})
+			zero := 0
+			w.emit(core.WorkerEvent{Type: "activity", State: "idle", Background: &zero})
+			f.finish(w, d2, "tool done")
+			eventually(t, func() bool { return f.tr.receiptDone("toolturn") })
+			if s := f.g.getSlot(f.room().Key); s == nil || !f.g.reclaimable(s) {
+				t.Fatal("worker remained non-reclaimable after tool turn finished")
+			}
+			f.send(f.message("aftertool", "/model native-one", "owner"))
+			if model.changes != 2 || model.model != "native-one" {
+				t.Fatalf("model switch after tool turn failed: changes=%d model=%s", model.changes, model.model)
+			}
 		})
 	}
 }

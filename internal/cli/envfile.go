@@ -22,7 +22,7 @@ var envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // USERPROFILE are deliberately excluded; the service manager provides them.
 var runtimeEnvAllowlist = []string{
 	"TZ", "PATH", "LANG", "LC_ALL",
-	"CLAUDE_CONFIG_DIR", "CODEX_HOME",
+	"CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR",
 	"CLAUDE_CODE_GIT_BASH_PATH",
 	"CLAUDE_CODE_AUTO_COMPACT_WINDOW",
 	"CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",

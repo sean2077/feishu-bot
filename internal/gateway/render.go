@@ -66,8 +66,11 @@ type render struct {
 
 func newRender(g *Gateway, s *slot, anchor *core.Delivery) *render {
 	r := &render{g: g, room: s.room, session: s.session.ID, harness: s.session.Harness, cardTitle: g.replyCardTitle(s.room, s.session.ID), ctx: s.ctx, blocks: map[string]*renderBlock{}, thinking: map[string]string{}, status: "处理中", deliveryID: "preview:" + core.NewID(), started: time.Now().UnixMilli(), details: replyDetails{Model: g.config.Model.Model, ProjectPath: g.workspaceLabel(s.room, s.room.ProjectID, s.workspace.Work), ThinkingIconKey: g.thinkingIcon()}}
-	if usesTurnProtocol(s.session.Harness) {
+	if core.HarnessCapabilitiesFor(s.session.Harness).NativeModelCatalog {
 		r.details.Model = s.session.HarnessModel
+		if r.details.Model == "" {
+			r.details.Model = s.activeModel
+		}
 	} else if model, ok := g.adoptedTranscriptModel(s.room, s.session.ID, s.session.Profile); ok {
 		r.details.Model = model
 	} else if project, ok := g.config.Project(s.room.ProjectID); ok {

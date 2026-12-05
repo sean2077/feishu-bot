@@ -8,29 +8,41 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"syscall"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/sean2077/feishu-bot/internal/core"
+	"github.com/sean2077/feishu-bot/internal/process"
 )
 
-// CheckCodexRelease reads the existing local control socket. It never starts
-// a daemon, subscribes to a thread, or changes its queue. A missing default
-// daemon is accepted only as part of the operator's explicit local handoff.
+// CheckCodexRelease inspects the local Codex daemon without starting one,
+// subscribing to a thread, or mutating any queue.
 func CheckCodexRelease(ctx context.Context, profile, thread string) error {
+	return CheckCodexReleaseForConfig(ctx, core.Config{}, profile, thread)
+}
+
+// CheckCodexReleaseForConfig checks both the control socket path and, on
+// platforms where the daemon may not use the Unix socket path (such as Windows),
+// queries the read-only `codex app-server daemon version` status.
+func CheckCodexReleaseForConfig(ctx context.Context, c core.Config, profile, thread string) error {
 	path := filepath.Join(profile, "app-server-control", "app-server-control.sock")
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
+	if _, err := os.Lstat(path); err == nil {
+		return checkCodexControlSocket(ctx, path, thread)
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return errors.New("cannot inspect the Codex control socket")
 	}
+	return checkCodexPlatformDaemon(ctx, c, profile, thread)
+}
+
+func checkCodexControlSocket(ctx context.Context, path, thread string) error {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	dialer := websocket.Dialer{NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", path)
 	}}
 	conn, _, err := dialer.DialContext(ctx, "ws://localhost/", nil)
-	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, os.ErrNotExist) {
+	if isSocketUnavailableErr(err) {
 		return nil
 	}
 	if err != nil {
@@ -42,6 +54,30 @@ func CheckCodexRelease(ctx context.Context, profile, thread string) error {
 	_ = conn.SetReadDeadline(deadline)
 	_ = conn.SetWriteDeadline(deadline)
 	return checkCodexLoaded(thread, conn.WriteJSON, conn.ReadJSON)
+}
+
+func probeCodexDaemonStatus(ctx context.Context, c core.Config, profile string) (status, socketPath string, err error) {
+	binary, err := HarnessExecutable(c, "codex")
+	if err != nil {
+		return "", "", nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", "", nil
+	}
+	env := HarnessEnvironment(c, core.Workspace{Home: home, NativeConfig: "inherit", ConfigDir: profile}, core.Project{}, "codex")
+	out, err := process.CheckCommand(ctx, env, binary, "app-server", "daemon", "version")
+	if err != nil || strings.TrimSpace(out) == "" {
+		return "", "", nil
+	}
+	var info struct {
+		Status     string `json:"status"`
+		SocketPath string `json:"socketPath"`
+	}
+	if json.Unmarshal([]byte(out), &info) != nil {
+		return "", "", nil
+	}
+	return strings.ToLower(strings.TrimSpace(info.Status)), strings.TrimSpace(info.SocketPath), nil
 }
 
 func checkCodexLoaded(thread string, write func(any) error, read func(any) error) error {

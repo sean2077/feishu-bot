@@ -157,11 +157,11 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-X github.com/sean2077/feishu-bot/int
 
 将群聊或私聊的 `projectId` 指向这个项目。在项目使用的服务账户下先完成 CLI 登录，再运行 `feishu-bot doctor --config <path>`。需要指定安装位置时设置 `runtime.codexExecutable` 或 `runtime.agyExecutable`。所有项目都只启用 Codex 或 agy 时可以省去顶层 `model` 和 Claude 凭据。需要三个后端时把 `claude` 加入允许列表，并填写原有 Claude 模型配置。
 
-- `nativeConfig: "inherit"` 使用运行服务的系统账户及对应原生配置目录。Windows 服务、systemd 或自定义 `CODEX_HOME` 可能与交互终端使用不同的目录。认领本机话题需要相同的原生配置身份。
+- `nativeConfig: "inherit"` 使用运行服务的系统账户及对应原生配置目录（`CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`ANTIGRAVITY_APP_DATA_DIR` 均按同一规则核对）。Windows 服务、systemd 或自定义目录可能与交互终端不同；认领本机话题需要相同的原生配置身份。
 - 默认 `isolated` 在房间的托管目录中保存 CLI 配置。可以预先在该配置环境完成登录，或用项目的 `envPassthrough` 显式提供对应后端的模型凭据。飞书应用密钥、Claude 模型凭据和其他项目操作的秘密不会随托管后端启动传入。
 - 在飞书执行 `/new codex` 或 `/new agy`。会话创建时固定后端；`/sessions` 可查看后端，`/resume` 在同一房间恢复原会话。托管进程就绪后，`/model` 列出当前账户的原生可选模型，`/model <模型ID>` 在会话空闲时保存选择并从下一轮起使用。
-- 这两个后端支持文本多轮、增量答复、原生工具请求的单次审批和停止。原生权限规则决定何时请求审批，已获准在沙箱内执行的操作可以直接运行。运行时收到的下一条普通消息按到达顺序进入下一轮。图片／附件、`/btw`、`/compact` 和供 Claude 使用的飞书 MCP 工具暂未接入。配置检查会指明不能兑现的工具、跨聊天读取或权限设置。部署中已有依赖这些设置的 Claude 项目可以独立保留。
-- 群绑定通过 `members` 和项目 `maintainers` 列出可使用原生 CLI 的人。启用 Codex／agy 的项目要求成员明确列名，不能使用 `allowAllMembers: true`。共用服务账户的成员应彼此信任。文件工具遵循原生 CLI 和操作系统的访问权限，房间 HOME 只分开配置和登录资料。对需要互相保密的工作区使用独立系统账户、状态目录和网关实例。
+- 托管 Codex 和 agy 均支持多轮对话、流式正文与思考展示、图片／文件附件、原生审批、`/compact`、`/usage`、停止与飞书 MCP 工具（历史读取、附件下载、发送文件、固定操作 `actions` 与 `mention_bot`），并映射项目 `permissionMode`（`default`、`acceptEdits`、`auto` 及显式配置的 `bypassPermissions`）。Codex 额外支持运行中补充／插队（`turn/steer`）、多题追问卡片与原生标题同步；agy 忙时普通消息按顺序进入下一轮，启动时默认传入 `--disable-telemetry`。混合启用 Claude 与 Codex／agy 的项目可保留 `allowedTools`、`settingsFile`、`trustedConfigDir` 与 `bash.rejectCwdPrefix`（仅作用于 Claude 会话）；纯 Codex／agy 项目拒绝这些仅 Claude 生效的字段。
+- 群绑定通过 `members` 和项目 `maintainers` 列出可使用原生 CLI 的人。启用 Codex／agy 的项目要求成员明确列名，不能使用 `allowAllMembers: true`。Windows 上若 PATH 同时存在 `codex.cmd` 和 `codex.exe`，网关优先选择原生 `.exe`；若只有 `.cmd` 包装脚本，请把 `runtime.codexExecutable` 指向原生可执行文件。共用服务账户的成员应彼此信任。文件工具遵循原生 CLI 和操作系统的访问权限，房间 HOME 只分开配置和登录资料。对需要互相保密的工作区使用独立系统账户、状态目录和网关实例。
 - `doctor` 对 Codex 运行 `app-server --help`，对 agy 运行 `acp --help`。使用继承配置时还核对相应资料目录是否存在。实际验收应再从飞书发起任务，完成一次需要批准的操作，停止或重启服务后追问上一轮的内容。
 
 ## 飞书应用与授权
@@ -307,7 +307,7 @@ Go 飞书 HTTP／WebSocket 客户端使用系统证书及 Go 的代理环境规�
 
 - `env` 是变量名到非敏感字面值的映射；值必须非空且不含 NUL。URL、profile 名、目录等非敏感值放这里；不要把密钥写在这里：变量名疑似凭据（`TOKEN`、`SECRET`、`PASSWORD`、`PASSWD`、`API_KEY`、`AUTHORIZATION`、`CREDENTIAL`、`PRIVATE_KEY` 等按段匹配）时，`doctor` 报告失败并提示改用 `envPassthrough`。
 - `envPassthrough` 是变量名列表，只放密钥；运行时从网关服务进程环境（包括 `service.env`）按名复制。缺失或空值时该变量不注入，`run` 仍会启动；但声明的名字视为部署要求：`doctor` 失败，`daemon install` 和升级会在改动现有安装前拒绝。下游工具应把缺失报告为未配置，而不是假设变量一定存在。
-- 加载配置时按大小写不敏感拒绝重复名、`env` 与 `envPassthrough` 的交叠，以及保留名。启用 Codex 或 agy 的项目还保留 `CODEX_HOME`，其值由部署环境和 `nativeConfig` 确定。保留名包括 `HOME`、`USERPROFILE`、`HOMEDRIVE`、`HOMEPATH`、`CLAUDE_CONFIG_DIR`、`CLAUDECODE`、`NODE_OPTIONS`、`DEBUG`，前缀 `ANTHROPIC_`、`CLAUDE_CODE_`、`CLAUDE_AGENT_SDK`、`FEISHU_ACTION_`、`FEISHU_REQUEST_`，以及 `appSecretEnv`、`model.tokenEnv`、`model.extraHeaders` 中 `env:NAME` 引用的变量和各项目 `actions[].env` 引用的源变量。固定操作的凭据只应进入操作子进程，不能通过项目 passthrough 交给原生 Agent；违规时加载失败，错误只包含项目 ID、变量名和原因，不包含值。
+- 加载配置时按大小写不敏感拒绝重复名、`env` 与 `envPassthrough` 的交叠，以及保留名。启用 Codex 或 agy 的项目还保留 `CODEX_HOME`（启用 agy 时另保留 `ANTIGRAVITY_APP_DATA_DIR`），其值由部署环境和 `nativeConfig` 确定。保留名包括 `HOME`、`USERPROFILE`、`HOMEDRIVE`、`HOMEPATH`、`CLAUDE_CONFIG_DIR`、`CLAUDECODE`、`NODE_OPTIONS`、`DEBUG`，前缀 `ANTHROPIC_`、`CLAUDE_CODE_`、`CLAUDE_AGENT_SDK`、`FEISHU_ACTION_`、`FEISHU_REQUEST_`，以及 `appSecretEnv`、`model.tokenEnv`、`model.extraHeaders` 中 `env:NAME` 引用的变量和各项目 `actions[].env` 引用的源变量。固定操作的凭据只应进入操作子进程，不能通过项目 passthrough 交给原生 Agent；违规时加载失败，错误只包含项目 ID、变量名和原因，不包含值。
 - 项目变量在隔离／继承边界和代理、CA 变量之后叠加，因此可以覆盖同名继承值或代理设置；Windows 上写入前会删除仅大小写不同的同名键。
 - 环境只在下一次原生进程启动时生效，不进入房间键、会话身份或 resume 判断。修改配置后，等待空闲回收或显式 `/new`，新进程才使用新值。
 - 项目环境不进入固定操作子进程；固定操作仍只使用 `actions[].env`。

@@ -282,7 +282,19 @@ func permissionModeChecks(c core.Config) []Diagnostic {
 		}
 		detail := "Configured permissionMode: " + mode + "."
 		if mode == "auto" {
-			detail += " Auto mode forces the CLI's local safety classifier (CLAUDE_CODE_AUTO_MODE_SERVER=0); nonessential traffic stays disabled. The classifier uses claude-sonnet-5 through model.baseUrl, sends up to two billable requests per classification, and its availability is not_checked by doctor."
+			if p.AllowsHarness("claude") {
+				detail += " Auto mode forces the CLI's local safety classifier (CLAUDE_CODE_AUTO_MODE_SERVER=0); nonessential traffic stays disabled. The classifier uses claude-sonnet-5 through model.baseUrl, sends up to two billable requests per classification, and its availability is not_checked by doctor."
+			}
+			if p.AllowsHarness("codex") {
+				detail += " Codex sessions request approvalsReviewer=auto_review."
+			}
+			if p.AllowsHarness("agy") {
+				detail += " Antigravity sessions request ACP mode=auto."
+			}
+		}
+		if p.AllowsHarness("claude") && (p.AllowsHarness("codex") || p.AllowsHarness("agy")) &&
+			(len(p.AllowedTools) > 0 || p.SettingsFile != "" || p.TrustedConfigDir != "" || p.Bash.RejectCwdPrefix) {
+			detail += " Claude-only settings (allowedTools, settingsFile, trustedConfigDir, bash.rejectCwdPrefix) apply only to Claude sessions."
 		}
 		checks = append(checks, Diagnostic{Name: "project " + p.ID + " permission mode", OK: true, Detail: detail})
 	}

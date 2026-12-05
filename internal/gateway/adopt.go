@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -293,7 +294,7 @@ func offlineNotice(record store.AdoptedTopic) string {
 	if record.EffectiveHarness() == "agy" {
 		return agyOfflineNotice
 	}
-	return "本地 Codex 会话暂未交接。请确认本机线程和队列已停止，在同一配置及原工作目录用 feishu-bot attach --harness codex --native <UUID> --holder-pid 0 交接。"
+	return fmt.Sprintf("本地 Codex 会话暂未交接。请确认本机线程和队列已停止，在同一配置环境下执行 `feishu-bot attach --harness codex --native %s --holder-pid 0 --cwd %q` 完成交接。", record.Native, record.Work)
 }
 
 // adoptedRoomBusy reports why a re-attach must not hand the native session to

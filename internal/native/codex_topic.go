@@ -23,19 +23,44 @@ func CodexTranscript(profile, id, path string) (Transcript, error) {
 	if profile == "" || !core.ValidCodexThreadID(id) {
 		return Transcript{}, errors.New("invalid Codex thread or profile")
 	}
-	root, err := filepath.EvalSymlinks(filepath.Join(profile, "sessions"))
-	if err != nil {
+	var roots []string
+	for _, sub := range []string{"sessions", "archived_sessions"} {
+		if r, e := filepath.EvalSymlinks(filepath.Join(profile, sub)); e == nil {
+			roots = append(roots, r)
+		}
+	}
+	if len(roots) == 0 {
 		return Transcript{}, errors.New("cannot locate Codex session directory")
 	}
 	if path == "" {
-		matches, err := filepath.Glob(filepath.Join(root, "*", "*", "*", "rollout-*-"+id+".jsonl"))
-		if err != nil || len(matches) != 1 {
+		var matches []string
+		for _, r := range roots {
+			for _, pat := range []string{
+				filepath.Join(r, "*", "*", "*", "rollout-*-"+id+".jsonl"),
+				filepath.Join(r, "rollout-*-"+id+".jsonl"),
+			} {
+				if m, e := filepath.Glob(pat); e == nil {
+					matches = append(matches, m...)
+				}
+			}
+		}
+		if len(matches) != 1 {
 			return Transcript{}, errors.New("could not uniquely locate the local Codex rollout; pass --transcript-path")
 		}
 		path = matches[0]
 	}
 	physical, err := filepath.EvalSymlinks(path)
-	if err != nil || !core.Inside(root, physical) {
+	if err != nil {
+		return Transcript{}, errors.New("Codex rollout is outside the session directory")
+	}
+	inside := false
+	for _, r := range roots {
+		if core.Inside(r, physical) {
+			inside = true
+			break
+		}
+	}
+	if !inside {
 		return Transcript{}, errors.New("Codex rollout is outside the session directory")
 	}
 	info, err := os.Stat(physical)

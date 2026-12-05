@@ -299,7 +299,7 @@ func runNotify(ctx context.Context, c core.Config, o Options, out io.Writer) err
 		ConfigPath:      o.ConfigPath,
 		MessagingSocket: messagingSocket,
 		MessagingToken:  messagingToken,
-		NativeProfile:   terminalProfile(harness, holderPID > 0 || o.AttachHolderSet),
+		NativeProfile:   terminalProfile(harness),
 		AgyLSAddress:    agyLSAddress,
 		AgyCSRFToken:    agyCSRFToken,
 		AgyBin:          agyBin,

@@ -199,6 +199,8 @@ func NativeProfile(harness, home string) (dir string, override bool, err error) 
 		overrideEnv = "CLAUDE_CONFIG_DIR"
 	case "codex":
 		overrideEnv = "CODEX_HOME"
+	case "agy":
+		overrideEnv = "ANTIGRAVITY_APP_DATA_DIR"
 	}
 	if value := os.Getenv(overrideEnv); overrideEnv != "" && strings.TrimSpace(value) != "" {
 		dir, override = value, true

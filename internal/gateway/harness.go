@@ -24,20 +24,16 @@ func (g *Gateway) roomHarness(r core.Room) (string, error) {
 	return g.defaultHarness(r), nil
 }
 
-func usesTurnProtocol(h string) bool { return h == "codex" || h == "agy" }
-
 func harnessInputIssue(h string, m core.Message, cmd string) string {
-	if !usesTurnProtocol(h) {
-		return ""
-	}
+	caps := core.HarnessCapabilitiesFor(h)
 	switch {
-	case cmd == "/btw" || cmd == "/ps":
-		return h + " 尚未启用运行中补充。普通消息会在当前轮结束后处理。"
-	case cmd == "/compact":
+	case (cmd == "/btw" || cmd == "/ps") && !caps.MidTurnSteer:
+		return h + " 暂不支持运行中补充。普通消息会在当前轮结束后按顺序处理。"
+	case cmd == "/compact" && !caps.ManualCompact:
 		return h + " 尚未接入手动上下文压缩。"
-	case len(m.Resources) != 0:
+	case len(m.Resources) != 0 && !caps.Attachments:
 		return h + " 当前仅接收文本。含附件的这条消息未提交，请发送完整的文本请求。"
-	case otherBot(m):
+	case otherBot(m) && !caps.OtherBots:
 		return h + " 当前仅接收获准用户的消息。"
 	default:
 		return ""
@@ -50,7 +46,7 @@ func (g *Gateway) checkHarness(r core.Room, harness string, checkExecutable bool
 		return fmt.Errorf("%w (%s)", errHarnessDisabled, harness)
 	}
 	if checkExecutable {
-		if usesTurnProtocol(harness) {
+		if core.HarnessCapabilitiesFor(harness).NativeModelCatalog {
 			return native.CheckHarnessProtocol(g.ctx, g.config, harness)
 		}
 		_, err := native.HarnessExecutable(g.config, harness)

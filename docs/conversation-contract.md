@@ -6,7 +6,7 @@
 
 普通消息沿用本会话的后端。`/new [claude|codex|agy]` 仅由有权管理该会话的用户执行，无参数时使用项目默认后端。无效或未启用的选择保留当前会话；有效的 `/new` 沿用原有停止和新建语义。`/resume` 恢复当前房间中已保存的后端和原生 ID。项目默认值的变更只影响新会话。
 
-托管 Codex 和 agy 目前接收文本，支持顺序多轮、流式正文、工具的单次审批及停止。忙时普通消息等待下一轮。回复卡按本条飞书输入归属，未经确认的外部提交继续标为 uncertain。完成首轮后使用 `/model` 查看 CLI 报告的当前模型和可选 ID。会话空闲时，有管理权限的人可用 `/model <完整模型ID>` 选择模型。选择随本会话保存，恢复时重新应用。`/rename` 可设置飞书内名称。下文的 Claude 专属模型配置、运行中补充、手动压缩、附件和原生 MCP 工具适用于 Claude 后端。
+托管 Codex 和 agy 均支持多轮对话、流式正文与思考过程（thinking）展示、图片／文件附件输入、原生工具单次审批、`/stop`、`/compact`、`/usage` 以及经本地 loopback MCP 提供的飞书工具（`read_chat_history`、`fetch_attachment`、`send_file`、`project_action`、`mention_bot`）。其中 Codex 还支持运行中追加／插队（`/btw`、`/ps` 及忙时普通消息走 `turn/steer`）、多题追问卡片（`item/tool/requestUserInput`）和 `/rename` 原生标题同步（`thread/name/set`）；agy 忙时普通消息按到达顺序进入下一轮，`/rename` 保存飞书目录名称。回复卡按本条飞书输入归属并展示实际活跃模型，未经确认的外部提交继续标为 uncertain。进程就绪后使用 `/model` 查看 CLI 报告的当前模型和可选 ID；会话空闲时，有管理权限的人可用 `/model <完整模型ID>` 选择模型，选择随本会话保存并在恢复时重新应用。下文的管理员预定义 `modelProfiles` 适用于 Claude 后端。
 
 ## 授权与触发
 

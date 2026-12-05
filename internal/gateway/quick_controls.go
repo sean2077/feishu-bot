@@ -81,7 +81,7 @@ func (g *Gateway) quickControls(r core.Room, session, turn, output string) []any
 // quickTurnControls carries the requester of the turn in the signed payload.
 // The requester is taken from the native anchor, never from a card callback.
 func (g *Gateway) quickTurnControls(r core.Room, session, turn, output, requester, harness string) []any {
-	return g.quickControlSet(r, session, turn, output, "", requester, false, !usesTurnProtocol(harness))
+	return g.quickControlSet(r, session, turn, output, "", requester, false, core.HarnessCapabilitiesFor(harness).MidTurnSteer)
 }
 
 // A later failed delivery attempt gets new controls, while duplicate clicks on
@@ -556,8 +556,8 @@ func (g *Gateway) quickSupplement(ctx context.Context, r core.Room, a core.CardA
 		return "请稍后重新提交。", ctx.Err()
 	}
 	defer s.events.Unlock()
-	if usesTurnProtocol(s.session.Harness) {
-		return "此后端尚未接入运行中补充。", nil
+	if !core.HarnessCapabilitiesFor(s.session.Harness).MidTurnSteer {
+		return "此后端暂不支持运行中补充。", nil
 	}
 	target, err := g.callbackTarget(ctx, r)
 	if err != nil {
